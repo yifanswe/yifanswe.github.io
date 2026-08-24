@@ -1,5 +1,7 @@
 # Audio narration sync
 
+> **Retired 2026-08-24.** The production manifest is empty, tracked MP3s were removed, and GitHub Release/tag `audio-v1` was deleted. Do not regenerate or upload narration unless Yifan explicitly restores the feature. The remaining material is historical recovery documentation.
+
 Article narration MP3s are **not** stored in this repo — they live as assets on
 the GitHub Release tagged **`audio-v1`** (≈1.9 GB, 134 files). Keeping them out
 of git keeps the Pages site small and ToS-clean. The site references them via:
