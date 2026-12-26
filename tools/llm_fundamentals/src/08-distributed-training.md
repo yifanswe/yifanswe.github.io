@@ -118,7 +118,7 @@ def ring_all_reduce(x):                       # x: [n]
 [带宽] gloo 本机 16MB all-reduce: 15.8 ms，algbw 1.06 GB/s，busbw 1.59 GB/s
 ```
 
-发送量和公式完全一致；误差来自浮点加法顺序不同。本机 gloo 走回环 TCP，只有约 1.6 GB/s，仅用来验证语义。
+发送量和公式完全一致；误差来自浮点加法顺序不同。本机 gloo 走回环 TCP，只有约 1.6 GB/s，仅用来验证语义；这一行的耗时和带宽随机器负载每次运行都会变化，只看量级。
 
 <div class="callout todo"><strong>TODO（需要 NVIDIA GPU）：</strong>在 8×H100 节点上把脚本后端换成 <code>nccl</code>、张量放到 <code>cuda</code>，并跑 <code>nccl-tests</code> 的 <code>all_reduce_perf -b 8 -e 4G -f 2 -g 8</code>，记录节点内与跨节点的 busbw，填入上表。</div>
 

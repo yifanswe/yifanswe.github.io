@@ -87,7 +87,7 @@ $$36 \times 2 \times 8 \times 128 \times 2 = 147{,}456 \text{ 字节} = 144\ \te
 
 $$10 \times 2 \times 2 \times 256 \times 2 = 20{,}480 \text{ 字节} = 20\ \text{KiB/token}$$
 
-部署分析论文给出的数字是 BF16 下 20.3 KiB/token（多出来的是 QSA 索引器的 FP8 key：每 4 个 token 平均成一条 128 维 key）、FP8 10.3 KiB、NVFP4 5.9 KiB；30 层 GDN 状态是每序列固定 60 MiB（FP32）。同样 32K token，Qwen4 每条序列约 0.7 GiB，是 Qwen3-8B 的 1/7 左右，而模型总参数是它的 4 倍多。2025–2026 年的新架构（Kimi Linear、Qwen3.8/Qwen4、DeepSeek-V4）几乎都把"降低每 token KV 字节"作为首要设计目标，原因就在这里，细节见 [11](11-kv-compression.md)、[12](12-sparse-attention.md)、[13](13-linear-attention-hybrid.md)。
+部署分析论文给出的数字是 BF16 下 20.3 KiB/token（多出来的是 QSA 索引器的 FP8 key：每 4 个 token 平均成一条 128 维 key）、FP8 10.3 KiB、NVFP4 5.9 KiB；30 层 GDN 状态是每序列固定 60 MiB（FP32）。同样 32K token，Qwen4 每条序列约 0.7 GiB，约为 Qwen3-8B 的 1/6.4，而模型总参数是它的 4 倍多。2025–2026 年的新架构（Kimi Linear、Qwen3.8-Flash-Next/Qwen4、DeepSeek-V4）几乎都把"降低每 token KV 字节"作为首要设计目标，原因就在这里，细节见 [11](11-kv-compression.md)、[12](12-sparse-attention.md)、[13](13-linear-attention-hybrid.md)。
 
 Llama-3.1-8B（32 层、8 个 KV 头、head_dim 128）作为简单参照：128 KiB/token，和 Qwen3-8B 同一量级。
 
@@ -174,7 +174,7 @@ KV bytes/token (fp32) = 8*2*2*64*4 = 8192 B
   batch= 64  每步 106.67 ms  吞吐      600 tok/s
 ```
 
-（复核重跑时 batch=1/4/16/64 每步为 9.6/10.4/24.4/82.7 ms，趋势相同。）batch 从 1 到 4，每步时间几乎不变，吞吐涨 3.6 倍；到 16 以后每步时间开始明显增长（M1 的算力有限，加上注意力部分读 KV 的量随 batch 线性增长），吞吐饱和甚至回落。
+（复核重跑时 batch=1/4/16/64 每步为 9.6/10.4/24.4/82.7 ms，趋势相同。）batch 从 1 到 4，每步时间几乎不变，吞吐涨 3.6 倍；到 16 以后每步时间开始明显增长（M1 的算力有限，加上注意力部分读 KV 的量随 batch 线性增长），吞吐增长明显放缓（上面这次 batch=64 的吞吐比 16 略低，复核重跑时 batch=64 仍略高于 16，约 770 vs 660 tok/s；是否回落取决于机器负载）。
 
 ## 4. 指标：TTFT、TPOT、吞吐
 
@@ -289,7 +289,7 @@ decode 的时间 ≈ 每步读的字节数 / 带宽，所以把权重从 BF16（
 
 推理这一层的改进论文基本落在三类：
 
-1. **减少每 token 要读/存的字节**：KV 压缩、量化、稀疏注意力、线性注意力。先算它把 bytes/token 降了多少、精度掉多少；再看它是否需要重新训练（训练后即插即用 vs 需要继续预训练），以及有没有 vLLM/SGLang 的 kernel。DeepSeek-V4、Qwen3.8 这类改架构的方案只有新模型能用。
+1. **减少每 token 要读/存的字节**：KV 压缩、量化、稀疏注意力、线性注意力。先算它把 bytes/token 降了多少、精度掉多少；再看它是否需要重新训练（训练后即插即用 vs 需要继续预训练），以及有没有 vLLM/SGLang 的 kernel。DeepSeek-V4、Qwen3.8-Flash-Next 这类改架构的方案只有新模型能用。
 2. **一步产出多个 token**：投机解码、MTP、EAGLE、并行解码。先找报告里的接受率 $\alpha$ 和 $c$，用 6.2 的公式复算；再看它测的是 batch=1 还是高并发——大多数论文只报 batch=1 的加速。
 3. **调度**：prefill/decode 怎么共享或分离 GPU。看它优化的是 TTFT、TPOT 还是吞吐，用的什么负载（固定长度合成负载 vs 真实对话），以及 SLO 怎么定义。
 

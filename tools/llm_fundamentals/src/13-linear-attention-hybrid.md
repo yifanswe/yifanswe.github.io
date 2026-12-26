@@ -1,6 +1,6 @@
 ---
 title: 线性注意力与混合架构：DeltaNet、Gated DeltaNet、KDA
-desc: 去掉 softmax 后注意力变成一个固定大小的状态矩阵；delta 规则让它能改写记忆；Qwen3.8/Qwen4 和 Kimi Linear 为什么用 3:1 混合；serving 时状态怎么管。附可运行的等价性验证与关联回忆实验。
+desc: 去掉 softmax 后注意力变成一个固定大小的状态矩阵；delta 规则让它能改写记忆；Qwen3.8-Flash-Next/Qwen4 和 Kimi Linear 为什么用 3:1 混合；serving 时状态怎么管。附可运行的等价性验证与关联回忆实验。
 date: 2026/12/26
 ---
 
@@ -8,7 +8,7 @@ date: 2026/12/26
 
 [第 12 篇](12-sparse-attention.md)的稀疏注意力仍然要存下全部 KV、每步仍要给所有 token 打分。另一条路更激进：**让每一层只维护一个固定大小的状态矩阵**，不管上下文多长，decode 每步的计算和显存都是常数。这就是线性注意力（linear attention）。
 
-2026 年它已经是生产主线的一半：Qwen3.8-Next 和 Qwen4-35B-A3B 的 3/4 层是 Gated DeltaNet（GDN），Kimi Linear 的 3/4 层是 Kimi Delta Attention（KDA），剩下 1/4 层用（稀疏的）全注意力。本篇讲清楚：
+2026 年它已经是生产主线的一半：Qwen3.8-Flash-Next 和 Qwen4-35B-A3B 的 3/4 层是 Gated DeltaNet（GDN），Kimi Linear 的 3/4 层是 Kimi Delta Attention（KDA），剩下 1/4 层用（稀疏的）全注意力。本篇讲清楚：
 
 - 线性注意力怎么从 softmax 注意力推出来，状态矩阵 $S$ 是什么、形状多大；
 - 为什么最朴素的线性注意力效果差（记忆只能加、不能改，key 一多就互相串扰）；
@@ -191,9 +191,12 @@ Kimi Linear 技术报告（[arXiv 2510.26692](https://arxiv.org/abs/2510.26692)�
 [关联回忆] key/value 维度 d=64（状态矩阵 64x64），20 次随机试验，读出与正确 value 的平均余弦相似度
   n 对 | softmax 注意力 | 线性注意力 | DeltaNet（β=1） | DeltaNet（β=1，过 3 遍）
     4 | 1.000 | 0.980 | 0.988 | 1.000
+    8 | 1.000 | 0.954 | 0.972 | 1.000
    16 | 1.000 | 0.905 | 0.931 | 0.998
    32 | 1.000 | 0.821 | 0.839 | 0.976
+   48 | 1.000 | 0.759 | 0.752 | 0.913
    64 | 1.000 | 0.710 | 0.671 | 0.818
+   96 | 1.000 | 0.636 | 0.544 | 0.632
   128 | 1.000 | 0.578 | 0.445 | 0.489
   256 | 1.000 | 0.446 | 0.245 | 0.248
 
@@ -227,7 +230,7 @@ Kimi Linear 技术报告（[arXiv 2510.26692](https://arxiv.org/abs/2510.26692)�
 单靠线性层不够，这一点几家的报告说法一致：
 
 - Kimi Linear 报告："长上下文检索仍是纯线性注意力的主要瓶颈"，所以和少量全局注意力层（MLA）混合；纯线性结构受有限状态容量限制，长序列建模和上下文检索在理论上就困难。
-- Qwen3.8-Next 报告：GDN 层以线性代价把前缀压进固定状态，每 4 层一个全注意力层"保留直接的 token 级检索，这是任何有限状态记忆都无法精确复现的"。
+- Qwen3.8-Flash-Next 报告：GDN 层以线性代价把前缀压进固定状态，每 4 层一个全注意力层"保留直接的 token 级检索，这是任何有限状态记忆都无法精确复现的"。
 
 具体配置：
 
@@ -246,7 +249,7 @@ Kimi 报告比较过逐层交替和逐头混合两种方式，选了逐层（报
 线性层和全注意力层要的缓存完全不同：
 
 - **全注意力层**：KV 缓存，按 token 增长，用 PagedAttention 分页（[第 7 篇](07-serving-systems.md)）。
-- **线性层**：每个请求每层一个固定大小的状态（GDN 每头 $d_v \times d_k$ 个数，外加短卷积的少量状态），不随长度增长，**不需要按 token 分页**。对 Qwen4 这类 3:1 模型，部署分析论文的结论是：并发上限由状态内存或推理引擎的准入限制决定，具体取决于引擎和提示长度；长上下文相对全注意力模型很便宜，单请求 decode 速度在 256K 提示以内几乎不随提示长度变。
+- **线性层**：每个请求每层一个固定大小的状态（GDN 每头 $d_v \times d_k$ 个数，外加短卷积的少量状态），不随长度增长，**不需要按 token 分页**。对 Qwen4 这类 3:1 模型，部署分析论文的结论是：并发上限由内存（线性层每序列固定的递推状态 + 全注意力层按 token 增长的 KV，二者之和）或推理引擎的准入限制决定，具体取决于引擎和提示长度——许多短请求主要受状态内存限制，少数长请求主要受 KV 内存限制；长上下文相对全注意力模型很便宜，单请求 decode 速度在 256K 提示以内几乎不随提示长度变。
 
 难点在**前缀缓存**。KV 缓存可以按块复用：两个请求前 1000 个 token 相同，就共享这 1000 个 token 的 KV 块。线性层的状态是"读完整个前缀之后的一个矩阵"，不能截一半复用——除非你恰好在那个位置存过一份状态快照。vLLM 的 [Hybrid KV Cache Manager 设计文档](https://docs.vllm.ai/en/stable/design/hybrid_kv_cache_manager/) 的做法：
 
@@ -256,7 +259,7 @@ Kimi 报告比较过逐层交替和逐头混合两种方式，选了逐层（报
 
 投机解码也受影响：验证失败时 KV 缓存只需截断，递推状态却要回滚到某个检查点；部署分析论文专门指出这一点。
 
-<div class="callout prod"><strong>生产中怎么做：</strong>2026 年主流长上下文开源模型的"线性层"是 Gated DeltaNet（Qwen3.8-Next、Qwen4-35B-A3B）或其细粒度门控变体 KDA（Kimi Linear），都以 3:1 与全局层混合，全局层用 MLA（Kimi）或稀疏的 QSA（Qwen）。训练用分块并行 kernel（flash-linear-attention 一类库）。服务侧，vLLM 用统一页大小的内存池同时存 KV 块和递推状态，前缀缓存靠在块边界存状态快照；Qwen4 部署分析论文在单张 H100 上测了 vLLM、SGLang、TokenSpeed、llama.cpp，报告前缀缓存在共享前缀负载、64 并发时把吞吐提升 2.5 倍，vLLM + MTP 单用户最快（对话负载 355 token/s）。</div>
+<div class="callout prod"><strong>生产中怎么做：</strong>2026 年主流长上下文开源模型的"线性层"是 Gated DeltaNet（Qwen3.8-Flash-Next、Qwen4-35B-A3B）或其细粒度门控变体 KDA（Kimi Linear），都以 3:1 与全局层混合，全局层用 MLA（Kimi）或稀疏的 QSA（Qwen）。训练用分块并行 kernel（flash-linear-attention 一类库）。服务侧，vLLM 用统一页大小的内存池同时存 KV 块和递推状态，前缀缓存靠在块边界存状态快照；Qwen4 部署分析论文在单张 H100 NVL 上测了 vLLM、SGLang、TokenSpeed、llama.cpp，报告前缀缓存在共享前缀负载、64 并发时把吞吐提升 2.5 倍，vLLM + MTP 单用户最快（对话负载 355 token/s）。</div>
 
 <div class="callout todo"><strong>TODO（需要 NVIDIA GPU）：</strong>用 flash-linear-attention 库里的 Gated DeltaNet 分块 kernel 和本篇 Python 递推对拍；在 vLLM 上跑 Qwen4-35B-A3B，开关前缀缓存，用多轮对话负载观察状态快照的命中率与显存占用。</div>
 
@@ -284,7 +287,7 @@ Kimi 报告比较过逐层交替和逐头混合两种方式，选了逐层（报
 - Songlin Yang，[DeltaNet Explained Part I](https://sustcsonglin.github.io/blog/2024/deltanet-1/)、[Part II](https://sustcsonglin.github.io/blog/2024/deltanet-2/)（本篇的讲解顺序来源）
 - Gated DeltaNet：[arXiv 2412.06464](https://arxiv.org/abs/2412.06464)
 - Kimi Linear（KDA）：[arXiv 2510.26692](https://arxiv.org/abs/2510.26692)
-- Qwen3.8-Next 架构报告：[arXiv 2608.30320](https://arxiv.org/abs/2608.30320)
+- Qwen3.8-Flash-Next 架构报告：[arXiv 2608.30320](https://arxiv.org/abs/2608.30320)
 - Qwen4-35B-A3B 单卡 H100 部署分析：[arXiv 2612.17856](https://arxiv.org/abs/2612.17856)
 - vLLM，[Hybrid KV Cache Manager](https://docs.vllm.ai/en/stable/design/hybrid_kv_cache_manager/)
 - flash-linear-attention 库：[fla-org/flash-linear-attention](https://github.com/fla-org/flash-linear-attention)

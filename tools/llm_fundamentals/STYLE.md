@@ -73,7 +73,7 @@
 - 01-linear-algebra-refresher：线性代数速回：只复习用得到的部分
 - 01a-ml-basics：机器学习从零开始：参数、损失与梯度下降（数据/标签、模型与参数、损失、梯度下降、神经网络、过拟合）
 - 15-post-training-rl：后训练与强化学习：SFT、GRPO 与 rollout 基础设施
-- 原则补充：先讲 2026 生产主干，历史演化只保留解释当前机制所必需的部分；主例子用 DeepSeek-V4、Qwen3.8/Qwen4、Kimi Linear 等前沿模型（核实 config/报告），Llama-3.1-8B 只作次要参考。
+- 原则补充：先讲 2026 生产主干，历史演化只保留解释当前机制所必需的部分；主例子用 DeepSeek-V4、Qwen3.8-Flash-Next/Qwen4、Kimi Linear 等前沿模型（核实 config/报告），Llama-3.1-8B 只作次要参考。
 - 02-gpt-from-scratch：从零写一个 GPT：注意力、MLP、残差与归一化
 - 03-training：训练是怎么跑起来的：损失、反向传播、优化器与混合精度
 - 04-inference-kv-cache：推理：prefill、decode、KV 缓存、采样与投机解码

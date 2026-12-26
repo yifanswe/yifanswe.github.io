@@ -6,7 +6,7 @@ date: 2026/12/26
 
 ## 这一篇解决什么问题
 
-注意力（attention）的数学定义里有一个 `[seq, seq]` 的分数矩阵。朴素实现把它整块写进 GPU 显存（高带宽显存，High Bandwidth Memory，HBM）再读回来，序列一长，显存占用按 $N^2$ 涨，读写带宽也被它吃掉。FlashAttention 不改变计算结果（是精确注意力，不是近似），只改变计算顺序：把 Q、K、V 切成小块，在片上 SRAM（每个计算单元自带的共享内存和寄存器，容量约百 KB 级，带宽远高于 HBM）里算完一块就丢，靠"在线 softmax"把各块的结果正确地拼起来。2026 年所有主流训练框架和推理引擎（vLLM、SGLang、Megatron）跑的注意力 kernel 都是这个算法的后代。
+注意力（attention）的数学定义里有一个 `[seq, seq]` 的分数矩阵。朴素实现把它整块写进 GPU 显存（高带宽显存，High Bandwidth Memory，HBM）再读回来，序列一长，显存占用按 $N^2$ 涨，读写带宽也被它吃掉。FlashAttention 不改变计算结果（是精确注意力，不是近似），只改变计算顺序：把 Q、K、V 切成小块，在片上 SRAM（每个计算单元自带的共享内存和寄存器，容量约百 KB 级，带宽远高于 HBM）里算完一块就丢，靠"在线 softmax"把各块的结果正确地拼起来。2026 年所有主流训练框架和推理引擎（vLLM、SGLang、Megatron）跑的注意力 kernel 大多建立在这套分块 + 在线 softmax 的思路上（FlashAttention 本身或 FlashInfer 等同类实现）。
 
 读完你能：
 
@@ -239,7 +239,7 @@ saved for backward: O 262 KB + L 4.1 KB; a materialized P would be 2097 KB
 |---|---|---|---|---|
 | FlashAttention-2（2023） | A100 | 非矩阵乘法运算贵：A100 FP16 矩阵乘 312 TFLOPs/s，非矩阵乘 FP32 只有 19.5 TFLOPs/s（每个非矩阵乘 FLOP 贵 16 倍）；长序列时 batch×头数不够填满 108 个 SM | 只在最后除一次 $\ell$；反向只存 $L$；外层循环换成 Q 块并在序列维度上并行；warp 之间切分 Q 而不是 K，避免经共享内存做归约 | 比 FA1 约快 2 倍，A100 上达理论峰值 50–73% |
 | FlashAttention-3（2024） | H100 | H100 FP16 矩阵乘 989 TFLOPs/s，指数等特殊函数只有 3.9 TFLOPs/s；head_dim 128 时指数运算时间可达矩阵乘的一半 | 生产者/消费者 warp 专门化（warp specialization）：生产者 warp 只用 TMA（Tensor Memory Accelerator，异步拷贝单元）搬数据，消费者 warp 只算；两个 warpgroup "乒乓"调度，一个做 softmax 时另一个做矩阵乘；FP8 用分块量化 + Hadamard 变换（incoherent processing）降误差 | FP16 达 740 TFLOPs/s（75% 利用率），FP8 接近 1.2 PFLOPs/s；FP8 误差比基线 FP8 注意力低 2.6 倍 |
-| FlashAttention-4（2026） | B200/GB200 | B200 FP16/BF16 矩阵乘 2.25 PFLOPS（H100 约 1 PFLOPS），共享内存带宽和指数单元基本没涨，论文分析指数和共享内存流量比矩阵乘多耗时 25–60% | 用 FMA 单元上的多项式近似软件模拟一部分指数；**条件重缩放**：kernel 用以 2 为底的指数 `exp2`，分数先乘 $\log_2 e$；只有最大值涨幅超过阈值 $\tau$（论文取 8，对应缩放因子 $2^8=256$）才更新 $m$ 并缩放 acc，否则继续用旧的 $m$；反向用 256 KB/SM 的 Tensor Memory 和 2-CTA MMA 减共享内存流量和原子加；全部用 Python 里的 CuTe-DSL 编写 | B200 BF16 达 1613 TFLOPs/s（71% 利用率），比 cuDNN 9.13 快至多 1.3 倍，比 Triton 快 2.7 倍；编译速度快 20–30 倍 |
+| FlashAttention-4（2026） | B200/GB200 | B200 FP16/BF16 稠密矩阵乘约 2.25 PFLOPS（按 DGX B200 整机规格 ÷ 8 推算，见 [05 篇](05-gpu-performance-model.md)；H100 约 1 PFLOPS），共享内存带宽和指数单元基本没涨，论文分析指数和共享内存流量比矩阵乘多耗时 25–60% | 用 FMA 单元上的多项式近似软件模拟一部分指数；**条件重缩放**：kernel 用以 2 为底的指数 `exp2`，分数先乘 $\log_2 e$；只有最大值涨幅超过阈值 $\tau$（论文取 8，对应缩放因子 $2^8=256$）才更新 $m$ 并缩放 acc，否则继续用旧的 $m$；反向用 256 KB/SM 的 Tensor Memory 和 2-CTA MMA 减共享内存流量和原子加；全部用 Python 里的 CuTe-DSL 编写 | B200 BF16 达 1613 TFLOPs/s（71% 利用率），比 cuDNN 9.13 快至多 1.3 倍，比 Triton 快 2.7 倍；编译速度快 20–30 倍 |
 
 FA4 的条件重缩放（论文 3.1.4 节）可以直接在本篇代码里验证（第 5 节）。代码和 FA4 一样先把分数乘 $\log_2 e$ 换到以 2 为底，再用 $2^{s-m}$ 代替 $e^{s-m}$，结果不变。为什么跳过重缩放仍然正确？因为 $\ell$ 和 acc 只要以**同一个**基准 $m'$ 累加，最后的比值 $\mathrm{acc}/\ell$ 和基准无关；不更新 $m$ 的唯一风险是 $2^{s-m'}$ 大于 1，阈值 $\tau=8$ 保证它不超过 $2^8=256$，FP32 累加器装得下。实测（随机数据，一行 4096 个分数，64 个块）：
 

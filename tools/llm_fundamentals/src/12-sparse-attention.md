@@ -8,7 +8,7 @@ date: 2026/12/26
 
 上下文到 128K–1M token 之后，decode 每生成一个 token 都要把整段 KV 缓存读一遍（[第 4 篇](04-inference-kv-cache.md)），prefill 的注意力计算随长度平方增长。[第 11 篇](11-kv-compression.md)讲的是"把每个 token 的 KV 存得更小"；这一篇讲另一条路：**每个 query 只去读一小部分 token 的 KV**，也就是稀疏注意力（sparse attention）。
 
-2026 年的生产主线是**训练出来的稀疏注意力**：DeepSeek-V3.2 的 DSA、DeepSeek-V4 的 CSA、Qwen3.8-Next / Qwen4 的 QSA、Kimi 的 MoBA。它们共同的结构是"一个便宜的打分器（索引器，indexer）先给所有历史 token 或块打分 → 取 top-k → 只在选中的 KV 上做正常注意力"。免训练的方法（StreamingLLM、H2O、Quest 等）是这条路线的前史，也是你读论文时最常遇到的一类"给现成模型加补丁"的工作。
+2026 年的生产主线是**训练出来的稀疏注意力**：DeepSeek-V3.2 的 DSA、DeepSeek-V4 的 CSA、Qwen3.8-Flash-Next / Qwen4 的 QSA、Kimi 的 MoBA。它们共同的结构是"一个便宜的打分器（索引器，indexer）先给所有历史 token 或块打分 → 取 top-k → 只在选中的 KV 上做正常注意力"。免训练的方法（StreamingLLM、H2O、Quest 等）是这条路线的前史，也是你读论文时最常遇到的一类"给现成模型加补丁"的工作。
 
 读完你能：
 
@@ -110,7 +110,7 @@ $$
    - 用 ReLU 而不是 softmax，报告说是出于吞吐考虑；索引器可以用 FP8 实现。
 2. **细粒度 token 选择**：按 $I_{t,:}$ 取 top-k 个 token，只在这些 token 的 KV 上做注意力。V3.2 每个 query 选 **2048** 个 KV token。
 
-注意索引器的复杂度：每个 query 仍要和**所有** $n$ 个 token 打分，总体是 $O(n^2)$，只是常数很小（头少、维度低、FP8）。核心注意力降到 $O(nk)$。
+注意索引器的复杂度：每个 query 仍要和**所有** $n$ 个 token 打分，即每个 query $O(n)$；prefill 时 $n$ 个 query 各做一次，总体是 $n \times O(n) = O(n^2)$（decode 每生成一个 token 是 $O(n)$），只是常数很小（头少、维度低、FP8）。核心注意力降到 $O(nk)$。
 
 **怎么训练**（报告第 2.1.1 节，从 128K 上下文的 V3.1-Terminus 继续训练）：
 
@@ -129,7 +129,7 @@ DeepSeek-V4（[arXiv 2606.19348](https://arxiv.org/abs/2606.19348)）的压缩�
 
 V4-Flash 的参数：$m=4$，索引器 64 个 query 头、头维 128，**top-k = 512**；与 CSA 交错的 HCA 层压缩率 $m'=128$ 且不做稀疏选择；前两层是纯滑动窗口。报告还说索引器内的注意力用 FP4 计算，并且 V4 选了比 V3.2 更小的 top-k。整体效果：1M 上下文下 V4-Pro 单 token FLOPs 是 V3.2 的 27%、KV 缓存是 10%。压缩本身在 [第 11 篇](11-kv-compression.md) 讲，这里只要记住：**压缩让索引器要打分的条目少了 m 倍**，直接降低了 DSA 那个 $O(n)$ 的打分成本。
 
-### QSA：Qwen3.8-Next / Qwen4 的微块索引器
+### QSA：Qwen3.8-Flash-Next / Qwen4 的微块索引器
 
 Qwen3.8-Flash-Next 架构报告（[arXiv 2608.30320](https://arxiv.org/abs/2608.30320)）里，每 4 层有 3 层是 Gated DeltaNet（[第 13 篇](13-linear-attention-hybrid.md)），1 层是全注意力；继续预训练时这些全注意力层换成 Qwen 稀疏注意力（Qwen Sparse Attention，QSA）。报告直接点出动机：DSA 的索引器是 $O(n^2)$，序列越长开销越不可忽略。
 
@@ -166,7 +166,7 @@ NSA（Native Sparse Attention，ACL 2025，[arXiv 2502.11089](https://arxiv.org/
 |---|---|---|---|---|---|
 | DSA（V3.2） | 每个 token | token | 独立索引器，ReLU，FP8 | 稠密蒸馏 + 稀疏训练 | top-2048 token |
 | CSA（V4） | 每 m=4 token 压成的条目 | 压缩条目 | 同 DSA，FP4 | 预训练 | top-512（Flash）/ 1024（Pro）条目 + 滑窗 |
-| QSA（Qwen3.8/4） | 微块（r 个 token 平均池化） | 微块 → token | 独立 MQA 索引器，ReLU | max 池化蒸馏 + 稀疏训练 | 预算 K token |
+| QSA（Qwen3.8-Flash-Next/4） | 微块（r 个 token 平均池化） | 微块 → token | 独立 MQA 索引器，ReLU | max 池化蒸馏 + 稀疏训练 | 预算 K token |
 | MoBA（Kimi） | 块（4096 token 均值） | 块 | 主 query · 块均值 | 继续训练 | top-12 块（含当前块） |
 
 ## 背景：免训练方法，以及你会读到的"补丁"类论文
@@ -246,13 +246,13 @@ def sparse_attention(q, K, V, keep_tokens):
 
 ## 稀疏注意力的核心 tradeoff
 
-- **索引器本身仍是 O(n)**。每个 query 要给所有 token/块打分。DSA 靠低精度和少头压常数；CSA 先压 m 倍；QSA 用微块池化把打分条目降到 $n/r$；MoBA 用大块。1M 上下文时这一项不能忽略，QSA 报告就是为此设计的。
+- **索引器本身仍是 O(n)**。每个 query 要给所有 token/块打分（每个 query $O(n)$，整段序列累计 $O(n^2)$，与上文 DSA 一节说的 $O(n^2)$ 是同一件事）。DSA 靠低精度和少头压常数；CSA 先压 m 倍；QSA 用微块池化把打分条目降到 $n/r$；MoBA 用大块。1M 上下文时这一项不能忽略，QSA 报告就是为此设计的。
 - **召回漏掉**：top-k 选错就永远看不到那个 token（在这一步）。PSA 指出固定 k 对不同 query/层不合适；Quest 不在前两层用稀疏；MoBA 保留最后 3 层完整注意力；V4-Flash 前两层用纯滑窗。
 - **粒度**：token 级（DSA）选得最准，但 KV 读取是散的；块/页级（Quest、MoBA、QSA 展开后）读取连续、kernel 友好，但块内有不相关 token 占预算。
 - **kernel 友好度**：GPU 一次读一整块连续内存最划算；同组 query 选同一批 KV 才能复用。NSA 和 DSA 报告都把这一条写成设计约束。
 - **要不要训练**：免训练方法能当天套上现成模型；训练过的方法质量更好，但需要一次继续预训练（DSA 约 945B token）。
 
-<div class="callout prod"><strong>生产中怎么做：</strong>2026 年开源前沿模型的长上下文层基本都是"训练过的索引器 + top-k"：DeepSeek-V3.2 用 DSA（top-2048 token，FP8 索引器），DeepSeek-V4 用 CSA（4 倍压缩后 DSA，top-k 在 V4-Flash 为 512、V4-Pro 为 1024，FP4 索引器，与 128 倍压缩的 HCA 交错；V4-Flash 前两层纯滑窗，V4-Pro 前两层用 HCA），Qwen3.8-Next 与 Qwen4-35B-A3B 在 1/4 的层用 QSA（其余 3/4 是 Gated DeltaNet），Kimi 的 MoBA 论文称其已用于支撑 Kimi 的长上下文请求（块 4096、top-12、最后 3 层完整注意力；注意 Kimi Linear 走的是 KDA + MLA 的另一条路，见第 13 篇）。共同点：KV 仍全部保留（容量靠 MLA/压缩/FP8 解决），每步只读选中的部分；索引器都先用完整注意力蒸馏、再稀疏继续训练；kernel 设计让同一 token 的多个头共享选中的 KV。推理框架方面，Qwen4 部署分析论文在单卡 H100 上对比了 vLLM、SGLang、TokenSpeed 和 llama.cpp，均已 day-0 支持该模型。</div>
+<div class="callout prod"><strong>生产中怎么做：</strong>2026 年开源前沿模型的长上下文层基本都是"训练过的索引器 + top-k"：DeepSeek-V3.2 用 DSA（top-2048 token，FP8 索引器），DeepSeek-V4 用 CSA（4 倍压缩后 DSA，top-k 在 V4-Flash 为 512、V4-Pro 为 1024，FP4 索引器，与 128 倍压缩的 HCA 交错；V4-Flash 前两层纯滑窗，V4-Pro 前两层用 HCA），Qwen3.8-Flash-Next 与 Qwen4-35B-A3B 在 1/4 的层用 QSA（其余 3/4 是 Gated DeltaNet），Kimi 的 MoBA 论文称其已用于支撑 Kimi 的长上下文请求（块 4096、top-12、最后 3 层完整注意力；注意 Kimi Linear 走的是 KDA + MLA 的另一条路，见第 13 篇）。共同点：KV 仍全部保留（容量靠 MLA/压缩/FP8 解决），每步只读选中的部分；索引器都先用完整注意力蒸馏、再稀疏继续训练；kernel 设计让同一 token 的多个头共享选中的 KV。推理框架方面，Qwen4 部署分析论文在单卡 H100 上对比了 vLLM、SGLang、TokenSpeed 和 llama.cpp，均已 day-0 支持该模型。</div>
 
 <div class="callout todo"><strong>TODO（需要 NVIDIA GPU）：</strong>用 vLLM 加载 DeepSeek-V3.2 或 Qwen4-35B-A3B，测 decode 延迟随上下文长度（32K→256K）的变化，与同规模完整注意力模型对比；用 Nsight 看索引器 kernel 和稀疏注意力 kernel 各占多少时间。DeepSeek 的推理参考实现见 <a href="https://huggingface.co/deepseek-ai/DeepSeek-V3.2-Exp/tree/main/inference">DeepSeek-V3.2-Exp/inference</a>。</div>
 
@@ -281,7 +281,7 @@ def sparse_attention(q, K, V, keep_tokens):
 
 - DeepSeek-V3.2 技术报告（DSA）：[arXiv 2512.02556](https://arxiv.org/abs/2512.02556)
 - DeepSeek-V4 技术报告（CSA/HCA）：[arXiv 2606.19348](https://arxiv.org/abs/2606.19348)
-- Qwen3.8-Next 架构报告（QSA）：[arXiv 2608.30320](https://arxiv.org/abs/2608.30320)
+- Qwen3.8-Flash-Next 架构报告（QSA）：[arXiv 2608.30320](https://arxiv.org/abs/2608.30320)
 - Qwen4-35B-A3B 单卡 H100 部署分析：[arXiv 2612.17856](https://arxiv.org/abs/2612.17856)
 - MoBA：[arXiv 2502.13189](https://arxiv.org/abs/2502.13189)，代码 [MoonshotAI/MoBA](https://github.com/MoonshotAI/MoBA)
 - NSA：[arXiv 2502.11089](https://arxiv.org/abs/2502.11089)

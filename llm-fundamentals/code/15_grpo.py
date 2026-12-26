@@ -2,10 +2,10 @@
 15_grpo.py —— 后训练最小闭环：SFT 损失掩码 + GRPO（组采样、组内归一化优势、裁剪目标 + KL）
 + 训练/推理数值不一致（logprob mismatch）与截断重要性采样（TIS）演示。
 
-任务：两位数以内加法 "a+b=" -> 答案数字串，答案由程序校验（可验证奖励，verifiable reward）。
+任务：一位数加法 "a+b="（a、b 取 0–9，共 100 题）-> 答案数字串，答案由程序校验（可验证奖励，verifiable reward）。
 策略：一个 2 层的小 GPT（约 0.1M 参数），先做少量 SFT 让它"会格式、半会算"，再用 GRPO 拉高正确率。
 
-运行：python 15_grpo.py      （Apple Silicon CPU 约 1–2 分钟）
+运行：python 15_grpo.py      （Apple Silicon CPU 约 10–20 秒）
 """
 import math, random, time
 import torch

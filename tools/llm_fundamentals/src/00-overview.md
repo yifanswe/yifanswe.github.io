@@ -66,7 +66,7 @@ $$\text{KV 字节/token} = 2 \times N_{attn} \times n_{kv} \times d_{head} \time
 
 $N_{attn}$ 是存 KV 的层数，$n_{kv}$ 是 KV 头数，$d_{head}$ 是头维度，$b$ 是每个数的字节数（bf16 为 2）。Qwen4-35B-A3B：$2 \times 10 \times 2 \times 256 \times 2 = 20480$ 字节，和 2612.17856 报告的 20,480 B/token 一致（该报告另算了索引器的 key，bf16 合计约 20.3 MiB/千 token）。线性注意力层的状态与长度无关：30 层 × 32 个头 × 128 × 128 × 4 字节（fp32）= 60 MiB 每个请求。
 
-运行 [00_model_shapes.py](https://github.com/Folobe26/yifanswe.github.io/blob/master/llm-fundamentals/code/00_model_shapes.py) 的真实输出（同时算了传统稠密模型 Llama-3.1-8B 作对照，config 读自公开镜像 [NousResearch/Meta-Llama-3.1-8B](https://huggingface.co/NousResearch/Meta-Llama-3.1-8B/blob/main/config.json)）：
+运行 [00_model_shapes.py](https://github.com/Folobe26/yifanswe.github.io/blob/master/llm-fundamentals/code/00_model_shapes.py) 的真实输出（同时算了传统稠密模型 Llama-3.1-8B 作对照，config 读自公开镜像 [NousResearch/Meta-Llama-3.1-8B](https://huggingface.co/NousResearch/Meta-Llama-3.1-8B/blob/main/config.json)；还打印了 Qwen3-8B）：
 
 ```
 == Qwen4-35B-A3B（主例）
@@ -82,6 +82,12 @@ $N_{attn}$ 是存 KV 的层数，$n_{kv}$ 是 KV 头数，$d_{head}$ 是头维�
     8192 token 的 KV：1.00 GiB
   131072 token 的 KV：16.00 GiB
   decode 每 token 约 2*N FLOPs = 16.1 GFLOPs（不含注意力）
+== Qwen3-8B
+  每层参数 192.9M，总参数 8.191B
+  每 token KV = 147456 字节 = 144 KiB
+    8192 token 的 KV：1.12 GiB
+  131072 token 的 KV：18.00 GiB
+  decode 每 token 约 2*N FLOPs = 16.4 GFLOPs（不含注意力）
 ```
 
 从这两组数字能读出整个系列的动机：
@@ -135,7 +141,7 @@ for step in range(5):                        # decode
 3. **预训练之后还有后训练（post-training）**：先用人工写好的问答做监督微调（Supervised Fine-Tuning，SFT），再用强化学习（Reinforcement Learning，RL）让模型自己生成答案、按奖励打分后更新。RL 阶段里推理和训练交替进行，需要同时有一套推理集群（生成样本）和训练集群，见 [后训练与强化学习](15-post-training-rl.md)。
 4. **规模需要很多 GPU**：模型、梯度、优化器状态放不进一张卡，数据量要几周甚至几个月，于是要把数据、张量、流水线、专家切到成百上千张 GPU 上。见 [分布式训练](08-distributed-training.md)。
 
-<div class="callout prod"><strong>生产中怎么做：</strong>推理侧，2026 年主流开源服务系统是 vLLM 和 SGLang：用分页的 KV 缓存（PagedAttention）、连续批处理（continuous batching）、前缀缓存（prefix caching）把多个请求的 decode 合成一个大批次以提高带宽利用率；常见部署还会把 prefill 和 decode 放在不同 GPU 上（分离式部署），并用 FP8 存 KV。训练侧，Megatron-LM 一类框架组合数据并行、张量并行、流水线并行和专家并行。模型结构上，前沿模型已经不是 32 层全注意力：DeepSeek-V4 交错使用压缩稀疏注意力 CSA 与重压缩 HCA，Qwen3.8 与 Kimi Linear 用线性注意力与全注意力 3:1 混合，目的都是压低长上下文的 KV 和计算。这些在 11–13 篇展开。</div>
+<div class="callout prod"><strong>生产中怎么做：</strong>推理侧，2026 年主流开源服务系统是 vLLM 和 SGLang：用分页的 KV 缓存（PagedAttention）、连续批处理（continuous batching）、前缀缓存（prefix caching）把多个请求的 decode 合成一个大批次以提高带宽利用率；常见部署还会把 prefill 和 decode 放在不同 GPU 上（分离式部署），并用 FP8 存 KV。训练侧，Megatron-LM 一类框架组合数据并行、张量并行、流水线并行和专家并行。模型结构上，前沿模型已经不是 32 层全注意力：DeepSeek-V4 交错使用压缩稀疏注意力 CSA 与重压缩 HCA，Qwen3.8-Flash-Next 与 Kimi Linear 用线性注意力与全注意力 3:1 混合，目的都是压低长上下文的 KV 和计算。这些在 11–13 篇展开。</div>
 
 ## 四周路线图：哪篇讲哪一段，哪个方向需要它
 

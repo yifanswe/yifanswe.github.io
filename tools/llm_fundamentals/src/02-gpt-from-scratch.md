@@ -56,8 +56,8 @@ decode = lambda ids: "".join(itos[i] for i in ids)
 
 | 模型 | 词表大小 V | 来源 |
 |---|---|---|
-| DeepSeek-V4 | 128K | [技术报告](https://arxiv.org/abs/2606.19348) 4.1 节："still remain the vocabulary size to be 128K" |
-| Qwen3-8B | 151,936 | [config.json](https://huggingface.co/Qwen/Qwen3-8B/blob/main/config.json) |
+| DeepSeek-V4 | 129,280（约 128K） | [config.json](https://huggingface.co/deepseek-ai/DeepSeek-V4-Flash/blob/main/config.json) 的 `vocab_size`；[技术报告](https://arxiv.org/abs/2606.19348) 4.1 节："still remain the vocabulary size to be 128K" |
+| Qwen3-8B | 151,936（config 的 `vocab_size`，含填充；报告里实际 token 数为 151,669） | [config.json](https://huggingface.co/Qwen/Qwen3-8B/blob/main/config.json) |
 | Llama-3.1-8B（小型参照） | 128,256 | [config.json](https://huggingface.co/unsloth/Meta-Llama-3.1-8B/blob/main/config.json) |
 
 本篇不实现 BPE。想动手可以看 Karpathy 的 [minbpe](https://github.com/karpathy/minbpe)。
@@ -368,7 +368,7 @@ And so the fast of love in me with Mantua
 
 1. **改头数。** `--heads 1`、`--heads 12`。预期：参数量打印完全不变（验证 H 不进公式）。我们的短训练里 1 头反而更好；这个规模下每头 $d_h$ 变小（6 头时 32 维）的影响和多头的好处互相抵消。用默认 2000 步再比较一次，并换 2 个 `--seed`，看结论是否稳定。
 2. **去掉残差。** `--no-residual`。预期：明显更差——400 步时 val 3.34 vs 2.08，和"只按字符出现频率猜"的损失（tiny Shakespeare 的单字符熵，实测 3.313）几乎相同，也就是 4 层网络基本没学到上下文。再把 `--layers` 调到 8，差距应更大。
-3. **去掉 √d 缩放。** `--no-scale`。真实结果：短训练里没有变差（val 1.86）。原因：$d_h=32$、权重初始化标准差 0.02，初始分数远小于 1，softmax 本来就不饱和。改 `--d_model 512 --heads 2`（$d_h=256$）再比较，并在 `attention_by_hand` 里打印 `w.max(-1).values.mean()` 观察权重是否更接近 one-hot。
+3. **去掉 √d 缩放。** `--no-scale`。真实结果：短训练里没有变差（val 1.86）。原因：$d_h=32$、权重初始化标准差 0.02，初始分数远小于 1，softmax 本来就不饱和。改 `--d_model 512 --heads 2`（$d_h=256$）再比较，并观察权重是否更接近 one-hot：`attention_by_hand` 只接收 q、k、v，权重 `w` 是函数内的局部变量，所以在 `w = scores.softmax(dim=-1)` 下一行临时加 `print(w.max(-1).values.mean().item())`（只在评估时打印，或加一个计数器只打印前几次）。
 4. **SwiGLU 换回 GELU MLP。** 写一个 `nn.Linear(d, 4d) → GELU → nn.Linear(4d, d)` 的 MLP，参数量公式里 $3dh$ 换成 $8d^2$。注意本配置下 $8d^2 = 3dh = 294{,}912$，参数量仍是 1,820,736，正好是公平比较。预期 loss 略差或持平。
 
 KV 缓存留到[第 04 篇](04-inference-kv-cache.md)的练习。

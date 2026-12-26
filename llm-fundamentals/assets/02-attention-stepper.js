@@ -26,8 +26,8 @@
     ['② 打分：S = Q·Kᵀ', 'S 的 shape 是 [T, T] = [5, 5]。S[i][j] 是位置 i 的 q 和位置 j 的 k 的点积。', function (r) { return [['S = QKᵀ [5,5]', r.S, 'grid']]; }],
     ['③ 缩放：S / √d', '', function (r) { return [[useScale ? 'S / √4 = S / 2' : '未缩放（练习用）', r.Ss, 'grid']]; }],
     ['④ 因果掩码：j > i 的位置置为 −∞', '位置 i 只能看见 0..i。上三角被掩掉，softmax 后权重为 0。', function (r) { return [['掩码后 [5,5]', r.M, 'grid']]; }],
-    ['⑤ 按行 softmax：每行变成和为 1 的权重', '', function (r) { return [['注意力权重 P [5,5]', r.W, 'heat']]; }],
-    ['⑥ 加权求和：O = P·V', 'O 的 shape 是 [T, d] = [5, 4]。第 i 行是 V 的前 i+1 行的加权平均。', function (r) { return [['输出 O [5,4]', r.O, 'row']]; }]
+    ['⑤ 按行 softmax：每行变成和为 1 的权重', '', function (r) { return [['注意力权重 A [5,5]', r.W, 'heat']]; }],
+    ['⑥ 加权求和：O = A·V', 'O 的 shape 是 [T, d] = [5, 4]。第 i 行是 V 的前 i+1 行的加权平均。', function (r) { return [['输出 O [5,4]', r.O, 'row']]; }]
   ];
   function fmt(v) { if (v === -Infinity) return '−∞'; return Math.abs(v) >= 10 ? v.toFixed(1) : v.toFixed(2); }
   function matSVG(title, A, mode) {

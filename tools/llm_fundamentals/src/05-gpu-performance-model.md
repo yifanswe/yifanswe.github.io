@@ -81,7 +81,7 @@ $$I = \frac{2BDF}{2(BD + DF + BF)} \approx B \quad (\text{当 } B \ll D, F)$$
 推理时 $D, F$ 是模型维度（几千），$B$ 是这一步同时处理的 token 数。所以 **BF16 矩阵乘的算术强度约等于 token 批大小**。在 H100 上，$B$ 要超过约 295 个 token 才能吃满算力。
 
 - prefill：$B$ = prompt 长度 × 请求数，动辄几千，算力受限；
-- decode：$B$ = 并发序列数，常见 1–64，带宽受限；
+- decode：$B$ = 并发序列数，常见 1–256（与 [04 篇](04-inference-kv-cache.md) 一致），较小时带宽受限；
 - 训练：每步几百万 token，算力受限。
 
 **例：decode 的注意力**。每条序列有自己的 KV cache，没有跨序列共享的"权重"。一条序列、上下文 $s$ 个 token、$H$ 个 query 头、$H_{kv}$ 个 KV 头、head_dim $d_h$：FLOPs $\approx 4 H s d_h$（$QK^\top$ 和 $\cdot V$ 各 $2Hsd_h$），读 KV $= 2 \times 2 H_{kv} s d_h$ 字节（K 和 V，BF16）。

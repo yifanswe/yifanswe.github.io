@@ -176,7 +176,7 @@ GQA 是非 DeepSeek 系稠密模型的默认选择。以 Llama-3.1-8B 作参考�
 
 **跨层共享（cross-layer KV sharing）：** 相邻几层复用同一份 KV，再降低一个常数倍；目前主流前沿模型里用得少，更常见的是下面的混合架构。
 
-**混合架构：** 大部分层换成不需要 KV 缓存的线性注意力，只在少数层保留注意力。Kimi Linear（[arXiv 2510.26692](https://arxiv.org/abs/2510.26692)）KDA 与 MLA 3:1 混合，KV 最多减 75%，1M 解码吞吐最高 6 倍；Qwen3.8/Qwen4 用 Gated DeltaNet 与（稀疏）全注意力 3:1 混合。详见 [13 篇](13-linear-attention-hybrid.md)。
+**混合架构：** 大部分层换成不需要 KV 缓存的线性注意力，只在少数层保留注意力。Kimi Linear（[arXiv 2510.26692](https://arxiv.org/abs/2510.26692)）KDA 与 MLA 3:1 混合，KV 最多减 75%，1M 解码吞吐最高 6 倍；Qwen3.8-Flash-Next/Qwen4 用 Gated DeltaNet 与（稀疏）全注意力 3:1 混合。详见 [13 篇](13-linear-attention-hybrid.md)。
 
 ## 6. 横向对比
 
@@ -203,7 +203,7 @@ GQA 是非 DeepSeek 系稠密模型的默认选择。以 Llama-3.1-8B 作参考�
 <ul>
 <li>DeepSeek 系与 Kimi K2 用 MLA；vLLM、SGLang 有专门的 MLA 内核（FlashMLA 等），decode 走吸收写法，prefill 走展开写法。</li>
 <li>DeepSeek-V4 用 CSA/HCA 交错 + 滑窗 + KV 混合精度（RoPE 维 BF16、其余 FP8），报告还设计了异构 KV 缓存结构与落盘存储来复用共享前缀。</li>
-<li>Qwen3.8/Qwen4、Kimi Linear 用线性注意力 + 少量注意力层的 3:1 混合，大部分层没有随长度增长的 KV。</li>
+<li>Qwen3.8-Flash-Next/Qwen4、Kimi Linear 用线性注意力 + 少量注意力层的 3:1 混合，大部分层没有随长度增长的 KV。</li>
 <li>KV 精度：FP8 是默认安全选项；NVFP4 需要模型针对它做过训练或校准（如 Qwen4-35B-A3B），主要用来换容量。</li>
 <li>GQA 仍是大多数稠密开源模型的默认值，常见 8 个 KV 头。</li>
 </ul></div>

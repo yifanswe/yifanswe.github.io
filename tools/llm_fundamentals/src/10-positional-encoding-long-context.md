@@ -9,7 +9,7 @@ date: 2026/12/26
 - 写出 RoPE 的代码，并用数字验证「点积只依赖相对位置」；
 - 看懂 `config.json` 里的 `rope_theta`、`rope_scaling`（`yarn` / `llama3`）每个字段在改什么；
 - 解释为什么模型超过训练长度会坏，YaRN 修的是哪一部分，没修的是哪一部分；
-- 读长上下文评测（大海捞针、RULER、MRCR）时知道它们测了什么、没测什么。
+- 读长上下文评测（大海捞针 NIAH：在长文里藏一句话让模型找出来；RULER：一组合成的检索/多跳/聚合任务；MRCR：在大量相似对话请求里找出指定的那一个；详见第 8 节）时知道它们测了什么、没测什么。
 
 **预计用时（按一个月、约 120 小时的总预算）：** 阅读 2 小时 + 动手 2.5 小时（四个练习都做完，并对照两个真实 config）。前置：[02 篇的注意力](02-gpt-from-scratch.md)，以及 [01a 篇](01a-ml-basics.md)里「训练 = 根据损失调参数」的概念。
 
@@ -17,7 +17,7 @@ date: 2026/12/26
 
 ## 1. 注意力看不到顺序
 
-回顾注意力：输入 $X$（shape `[seq, d]`）经过三个矩阵得到 $Q=XW_Q$、$K=XW_K$、$V=XW_V$，输出是
+回顾注意力：输入 $X$（shape `[seq, d_model]`，$d_\text{model}$ 是模型宽度；本篇后面的 $d$ 专指 head_dim）经过三个矩阵得到 $Q=XW_Q$、$K=XW_K$、$V=XW_V$，输出是
 
 $$\text{Attn}(X)=\text{softmax}\!\left(\frac{QK^\top}{\sqrt{d}}\right)V$$
 
@@ -33,7 +33,7 @@ $QK^\top$ 的第 $(i,j)$ 个元素只是第 $i$ 个 token 的 query 和第 $j$ �
 
 ## 2. 两种加法：绝对位置 vs 相对位置
 
-最早的 Transformer 把一个「位置向量」$p_i$（固定的正弦函数或可学习的表 `[max_len, d]`）**加**到第 $i$ 个 token 的输入上。问题有两个：
+最早的 Transformer 把一个「位置向量」$p_i$（固定的正弦函数或可学习的表 `[max_len, d_model]`）**加**到第 $i$ 个 token 的输入上。问题有两个：
 
 - 可学习表只有 `max_len` 行，超过就没有向量可查；
 - 模型真正需要的往往是「这个 key 离我多远」，而加法把位置和内容混在一起，点积 $(x_i+p_i)^\top W_Q^\top W_K (x_j+p_j)$ 展开后有四项，相对距离 $i-j$ 只能被间接学出来。
@@ -129,7 +129,7 @@ def apply_rope(x, pos, inv_freq):
 
 不是每一维都要旋转。DeepSeek-V4 的 CSA/HCA 只对 query 和 KV 条目的**最后 64 维**做 RoPE，其余维度不带位置；因为它的 KV 条目同时充当 key 和 value，加权求和后的输出会带上绝对位置，所以报告还对注意力输出的最后 64 维用位置 $-i$ 再转一次，抵消成相对位置（[DeepSeek-V4 报告](https://arxiv.org/abs/2606.19348) 2.3.3 节）。MLA 的「解耦 RoPE」也是部分 RoPE 的一种，见 [11 篇](11-kv-compression.md)。
 
-还有走得更远的：Kimi Linear 的全注意力（MLA）层完全不用位置编码（NoPE），把位置和「越近越重要」的偏好交给线性注意力层（KDA）负责（[Kimi Linear](https://arxiv.org/abs/2510.26692) 第 4 节）。Qwen3.8 报告则说保留 RoPE：预训练时 RoPE 与 NoPE 差别不大，但 NoPE 版本后训练后无休止生成（不停止输出）的比例明显更高（[arXiv 2608.30320](https://arxiv.org/abs/2608.30320) 第 2 节）。这类混合架构见 [13 篇](13-linear-attention-hybrid.md)。
+还有走得更远的：Kimi Linear 的全注意力（MLA）层完全不用位置编码（NoPE），把位置和「越近越重要」的偏好交给线性注意力层（KDA）负责（[Kimi Linear](https://arxiv.org/abs/2510.26692) 第 4 节）。Qwen3.8-Flash-Next 报告则说保留 RoPE：预训练时 RoPE 与 NoPE 差别不大，但 NoPE 版本后训练后无休止生成（不停止输出）的比例明显更高（[arXiv 2608.30320](https://arxiv.org/abs/2608.30320) 第 2 节）。这类混合架构见 [13 篇](13-linear-attention-hybrid.md)。
 
 ## 5. 为什么超过训练长度会坏
 
@@ -226,7 +226,7 @@ Llama-3.1-8B 的 [config.json](https://huggingface.co/unsloth/Llama-3.1-8B/blob/
 <li>新模型：大 base（Llama 3 用 500000）+ 预训练末段逐级加长；发布时 config 里再带一个 YaRN 或 llama3 风格的 <code>rope_scaling</code>，把训练长度再放大若干倍。DeepSeek-V3 是 4K→160K 的 YaRN（factor 40），DeepSeek-V4-Pro 是 64K→1M（factor 16）。</li>
 <li>推理框架：vLLM、SGLang 读取 <code>rope_scaling</code> 自动选择 cos/sin 表；用户也可以命令行覆盖（vLLM 的 <code>--hf-overrides</code> 等），但超出模型真正训练过的长度，质量没有保证。</li>
 <li>cos/sin 表在服务启动时按最大长度预计算好，RoPE 通常和 QKV 投影或注意力内核融合，开销很小。</li>
-<li>混合架构正在改变位置编码的角色：Kimi Linear 的 MLA 层用 NoPE，Qwen3.8 保留 RoPE；DeepSeek-V4 只在 64 维上做部分 RoPE。</li>
+<li>混合架构正在改变位置编码的角色：Kimi Linear 的 MLA 层用 NoPE，Qwen3.8-Flash-Next 保留 RoPE；DeepSeek-V4 只在 64 维上做部分 RoPE。</li>
 </ul></div>
 
 ## 8. 怎么测长上下文

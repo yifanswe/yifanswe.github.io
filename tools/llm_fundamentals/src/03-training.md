@@ -9,7 +9,7 @@ date: 2026/12/26
 **读完能做什么**：
 - 手写一个线性层 + 交叉熵的反向传播，并与 PyTorch 自动求导（autograd）逐元素对上；
 - 给定模型和 batch，估出训练需要多少显存，说清每一部分的来源；
-- 看懂 DeepSeek-V4、Qwen3.8、Kimi K2 报告里"优化器"和"FP8 训练"章节在做什么；
+- 看懂 DeepSeek-V4、Qwen3.8-Flash-Next、Kimi K2 报告里"优化器"和"FP8 训练"章节在做什么；
 - 用 $6ND$ 估算一次预训练的 FLOPs 和 GPU 小时。
 
 **预计用时**：约 12 小时（阅读 5 小时 + 跑代码和做练习 7 小时）。参数、损失、梯度下降的最基本概念见 [机器学习最小必要基础](01a-ml-basics.md)，本篇默认你读过它。
@@ -454,7 +454,7 @@ DeepSeek-V4-Flash: C = 6 x 13e9 x 32e12 = 2.50e+24 FLOPs; 按 H100 BF16 稠密�
 
 训练层面的改进论文大多落在以下几个位置，读时先判断改的是哪一处：
 
-- **优化器**（Muon 变体、Polar Express 系数、Shampoo/SOAP）：看它在多大规模上和**调好的** AdamW 比，比的是同 token 数的 loss 还是墙钟时间；额外的矩阵运算在分布式切分下能否实现（DeepSeek-V4 和 Qwen3.8 都专门写了 Muon 与 ZeRO/Megatron 融合矩阵的工程处理）。只在 1B 以下验证的新优化器离生产很远。
+- **优化器**（Muon 变体、Polar Express 系数、Shampoo/SOAP）：看它在多大规模上和**调好的** AdamW 比，比的是同 token 数的 loss 还是墙钟时间；额外的矩阵运算在分布式切分下能否实现（DeepSeek-V4 和 Qwen3.8-Flash-Next 都专门写了 Muon 与 ZeRO/Megatron 融合矩阵的工程处理）。只在 1B 以下验证的新优化器离生产很远。
 - **低精度**（FP8、FP4、MX 格式）：看缩放粒度、哪些算子保留高精度、累加精度怎么保证，以及验证的 token 数（DeepSeek-V3 用约 1T token 验证）。只报告短训练 loss 的低精度论文，长训练中可能出现后期发散。
 - **显存**（重计算策略、激活压缩、优化器状态量化）：看省下的显存换来多少额外计算，是否改变数值结果。
 - **稳定性**（QK-Norm、QK-Clip、z-loss、新归一化）：看它是否只在特定结构（如 MLA）下才需要，以及是否改动了推理计算图。

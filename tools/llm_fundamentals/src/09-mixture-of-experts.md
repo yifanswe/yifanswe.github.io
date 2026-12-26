@@ -224,7 +224,7 @@ y.index_add_(0, flat_t[order], ys * g.reshape(-1)[order, None])  # combine
 
 ## 8. 推理时意味着什么
 
-- **显存按总参数算，计算按激活参数算**。V4-Pro 每 token 只算 49B，但 1.6T 参数（专家用 FP4）都要放进显存，单机放不下，必须多机 EP。Qwen4-35B-A3B 这类小 MoE 则能放进一张 H100：据 arXiv 2612.17856，用 FP8 权重、把 20.5 GB 的 n-gram 表放主机内存时，GPU 上权重为 39.7 GB。
+- **显存按总参数算，计算按激活参数算**。V4-Pro 每 token 只算 49B，但 1.6T 参数（专家用 FP4）都要放进显存，单机放不下，必须多机 EP。Qwen4-35B-A3B 这类小 MoE 则能放进一张 H100 NVL（94 GB HBM3）：据 arXiv 2612.17856，用 FP8 权重、把 20.5 GB 的 n-gram 表放主机内存时，GPU 上权重为 39.7 GB。
 - **小 batch 时是显存带宽瓶颈**（[第 05 篇](05-gpu-performance-model.md)）：decode 时每个专家只收到几个 token，矩阵乘退化成矩阵-向量乘，读权重的时间决定速度。batch 增大后，越来越多专家被激活，每个专家收到的 token 越多，算术强度才上来——MoE 要靠大 batch 才“变稠密”。
 - **EP 用在服务中**：DeepSeek-V3 报告 §3.4 的部署：prefill 最小单元 4 节点 32 卡，注意力 TP4+SP 配 DP8，MoE 用 EP32；decode 最小单元 40 节点 320 卡，注意力 TP4+SP 配 DP80，MoE 用 EP320，每卡只放一个专家，其中 64 卡放冗余专家和共享专家。
 - **冗余专家**：线上统计每个专家的负载，周期性（报告举例每 10 分钟）把热门专家复制多份。V3 prefill 阶段设 32 个冗余专家。
