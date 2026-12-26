@@ -4,11 +4,13 @@ desc: 每个 token 只用一小部分参数：路由器、共享专家、细粒�
 date: 2026/12/26
 ---
 
-**这一篇解决什么问题**：2025–2026 年的前沿开源模型几乎都是 MoE：DeepSeek-V4-Pro 总参数 1.6T、每个 token 只激活 49B。这一篇讲清楚 MoE 层的计算图、路由器怎么选专家、为什么负载均衡是头号工程问题、专家并行的通信成本，以及“总参数大、激活参数小”对训练和推理分别意味着什么。
+## 这一篇解决什么问题
+
+2025–2026 年的前沿开源模型几乎都是混合专家（Mixture of Experts，MoE）模型：DeepSeek-V4-Pro 总参数 1.6T、每个 token 只激活 49B。这一篇讲清楚 MoE 层的计算图、路由器怎么选专家、为什么负载均衡是头号工程问题、专家并行（Expert Parallelism，EP）的通信成本，以及“总参数大、激活参数小”对训练和推理分别意味着什么。
 
 **读完能做什么**：从模型 config 算出总参数和激活参数；读懂 DeepSeek/Qwen 报告里的路由和均衡设计；估算 EP 的 all-to-all 量；判断一个 MoE 部署是显存瓶颈还是通信瓶颈。
 
-**预计用时**：约 5 小时（阅读 2.5 小时 + 动手 2.5 小时）。前置：[GPT 结构](02-gpt-from-scratch.md) 里的 MLP（前馈网络）、[分布式训练](08-distributed-training.md) 的 all-to-all。
+**预计用时：** 全篇约 5 小时（阅读 2.5 + 动手 2.5）；两周核心路线只读其中一部分，见 [00 篇路线图](00-overview.md)。前置：[GPT 结构](02-gpt-from-scratch.md) 里的 MLP（前馈网络）、[分布式训练](08-distributed-training.md) 的 all-to-all。
 
 讲解顺序参考 Hugging Face 博客 [Mixture of Experts Explained](https://huggingface.co/blog/moe)（是什么 → 稀疏性 → 负载均衡 → 容量因子 → 并行与服务），生产细节以 DeepSeek-V3/V4 和 Qwen 的技术报告为准。
 
@@ -18,14 +20,16 @@ date: 2026/12/26
 
 $$\text{FFN}(u) = W_\text{down}\,\big(\text{SiLU}(W_\text{gate} u) \odot W_\text{up} u\big)$$
 
-- $u$: [d]，一个 token 的隐藏向量；$W_\text{gate}, W_\text{up}$: [ff, d]；$W_\text{down}$: [d, ff]。$\odot$ 是逐元素相乘，SiLU（$x\cdot\text{sigmoid}(x)$）是逐元素的非线性函数；这种“门控投影 × 上投影”的结构叫 SwiGLU，共 3 个矩阵，参数量 $3\,d\,ff$。
-- FFN 占稠密模型大约三分之二的参数和计算。
+此处沿用 DeepSeek 等论文的列向量写法，W 为 [out,in]；换成本系列的行向量写法就是 $\text{FFN}(u)=\big(\text{SiLU}(uW_\text{gate})\odot uW_\text{up}\big)W_\text{down}$，$W_\text{gate}$: [D, ff]，和 [02 篇](02-gpt-from-scratch.md) 的代码一致。本篇模型宽度用系列符号 $D$（DeepSeek 报告里记作 $D$ 或 $h$）。
 
-MoE 把这一个 FFN 换成 $E$ 个结构相同、参数不同的 FFN（叫“专家”，expert），外加一个小的**路由器**（router），对每个 token 只挑 $K$ 个专家计算，再按路由权重加权求和。参数量变成约 $E$ 倍，每个 token 的计算量只是 $K$ 个专家的。
+- $u$: [D]，一个 token 的隐藏向量；$W_\text{gate}, W_\text{up}$: [ff, D]；$W_\text{down}$: [D, ff]（列向量写法下的 shape）。$\odot$ 是逐元素相乘，SiLU（$x\cdot\text{sigmoid}(x)$）是逐元素的非线性函数；这种“门控投影 × 上投影”的结构叫 SwiGLU，共 3 个矩阵，参数量 $3\,D\,ff$。
+- 「FFN 占三分之二参数」这个常见说法有前提：原始 GPT 式的 GELU MLP（2 个矩阵，ff = 4D），每层 FFN 参数 $2\times D\times4D=8D^2$，注意力 $4D^2$（Q、K、V、O 各 $D\times D$），FFN 占 $8/12=2/3$。现代 SwiGLU + GQA 模型比例更高：[02 篇](02-gpt-from-scratch.md) 按 Llama-3.1-8B 的 config 算出每层 MLP 1.76 亿参数、注意力 4200 万，MLP 占 block 参数的 **80%**。MoE 正是对这部分下手。
+
+MoE 把这一个 FFN 换成 $E$ 个（专家数，Number of Experts；DeepSeek 报告里路由专家数记作 $N_r$）结构相同、参数不同的 FFN（叫“专家”，expert），外加一个小的**路由器**（router），对每个 token 只挑 $K$ 个专家计算，再按路由权重加权求和。参数量变成约 $E$ 倍，每个 token 的计算量只是 $K$ 个专家的。
 
 <figure>
 <svg viewBox="0 0 640 230" width="100%" xmlns="http://www.w3.org/2000/svg" font-size="11">
-<rect x="10" y="95" width="70" height="40" rx="5" fill="#eceff1" stroke="#555"/><text x="45" y="112" text-anchor="middle">token u</text><text x="45" y="127" text-anchor="middle">[d]</text>
+<rect x="10" y="95" width="70" height="40" rx="5" fill="#eceff1" stroke="#555"/><text x="45" y="112" text-anchor="middle">token u</text><text x="45" y="127" text-anchor="middle">[D]</text>
 <rect x="110" y="95" width="80" height="40" rx="5" fill="#fff9c4" stroke="#555"/><text x="150" y="112" text-anchor="middle">路由器</text><text x="150" y="127" text-anchor="middle">s_i = σ(u·e_i) [N_r]</text>
 <g>
 <rect x="250" y="15" width="110" height="30" rx="4" fill="#c8e6c9" stroke="#555"/><text x="305" y="34" text-anchor="middle">共享专家（总是算）</text>
@@ -52,12 +56,12 @@ $$g'_{i,t} = \begin{cases} s_{i,t} & s_{i,t} \in \text{TopK}(\{s_{j,t}\}, K_r) \
 
 $$h_t = u_t + \sum_{i=1}^{N_s}\text{FFN}^{(s)}_i(u_t) + \sum_{i=1}^{N_r} g_{i,t}\,\text{FFN}^{(r)}_i(u_t)$$
 
-- $e_i$: [d]，第 $i$ 个路由专家的“中心向量”，所有 $e_i$ 拼起来就是路由器的权重矩阵 [N_r, d]；
+- $e_i$: [D]，第 $i$ 个路由专家的“中心向量”，所有 $e_i$ 拼起来就是路由器的权重矩阵 [N_r, D]；
 - $s_{i,t}$：token 与专家的亲和度，标量；
 - $K_r$：每 token 激活的路由专家数（V3 为 8）；$N_s$：共享专家数（V3 为 1）；$N_r$：路由专家数（V3 为 256）；
 - $g_{i,t}$：门控权重，只在选中的专家上非零，归一化后和为 1。
 
-早期 MoE（Switch、GShard、Mixtral）用 softmax 打分。V3 改用 sigmoid，每个专家的分数独立，再在选中的 K 个里归一化。V4 又把打分函数从 Sigmoid 换成 $\sqrt{\text{Softplus}(\cdot)}$（V4 报告 §2.1），其余流程（top-K、归一化、无辅助损失偏置）不变。路由器只有 $N_r \times d$ 个参数，计算可以忽略；它是可训练的，靠门控权重 $g$ 接收梯度。
+早期 MoE（Switch、GShard、Mixtral）用 softmax 打分。V3 改用 sigmoid，每个专家的分数独立，再在选中的 K 个里归一化。V4 又把打分函数从 sigmoid 换成 $\sqrt{\text{Softplus}(\cdot)}$（V4 报告 §2.1），其余流程（top-K、归一化、无辅助损失偏置）不变。路由器只有 $N_r \times D$ 个参数，计算可以忽略；它是可训练的，靠门控权重 $g$ 接收梯度。
 
 ## 3. 共享专家与细粒度专家（DeepSeekMoE）
 
@@ -103,11 +107,11 @@ $T$ 是 batch 内 token 数。超出容量的 token 被丢弃（这一层不经�
 
 在训练损失里加一项，惩罚不均匀的路由（Switch 报告公式 4–6）：
 
-$$\mathcal{L}_\text{aux} = \alpha \cdot N \sum_{i=1}^{N} f_i \cdot P_i$$
+$$\mathcal{L}_\text{aux} = \alpha \cdot E \sum_{i=1}^{E} f_i \cdot P_i$$
 
 - $f_i$：这个 batch 里实际分给专家 $i$ 的 token 比例（来自 top-K 选择，不可导）；
 - $P_i$：路由器给专家 $i$ 的平均概率（可导）；
-- $N$：专家数；$\alpha$：系数（如 0.001）。分配完全均匀时 $\mathcal{L}_\text{aux}/\alpha = 1$。
+- $E$：专家数（Switch 原文记作 $N$）；$\alpha$：系数（如 0.001）。分配完全均匀时 $\mathcal{L}_\text{aux}/\alpha = 1$。
 
 问题：这项损失的梯度会和语言建模损失抢方向，$\alpha$ 大了伤模型质量，小了压不住不均衡。
 
@@ -125,7 +129,7 @@ V3/V4 仍保留一个系数很小的**序列级**辅助损失（V4-Pro 为 0.000
 
 ### 5.4 动手：三种情况的负载直方图
 
-[09_moe.py](https://github.com/Folobe26/yifanswe.github.io/blob/master/llm-fundamentals/code/09_moe.py) 实现 V3 风格的 MoE 层（sigmoid 打分、top-k、归一化门控、1 个共享专家），用 4 个簇、其中一簇占 70% 的有偏数据制造不均衡（16 个专家，top-2，每批 4096 token）。偏置更新的核心只有几行：
+[09_moe.py](https://github.com/Folobe26/yifanswe.github.io/blob/master/llm-fundamentals/code/09_moe.py) 实现 V3 风格的 MoE 层（sigmoid 打分、top-K、归一化门控、1 个共享专家），用 4 个簇、其中一簇占 70% 的有偏数据制造不均衡（16 个专家，top-2，每批 4096 token）。偏置更新的核心只有几行：
 
 ```python
 def route(self, x, use_bias=True):
@@ -174,6 +178,8 @@ mb.bias += gamma * torch.sign(load.mean() - load)            # 过载减，欠�
 
 切到“无辅助损失偏置”，几批之后最热门的专家 E0 的偏置 b 变成负数，负载条逐渐拉平。
 
+试一试：先停在“均衡前”，预测最热门专家是否超过红色容量线；切到“无辅助损失偏置”后预测 E0 的偏置符号（应为负），再看图核对。
+
 ## 6. 专家并行与 all-to-all
 
 EP（[第 08 篇](08-distributed-training.md#8-ep) 提过）把专家分散到多卡。一个 MoE 层的执行分四步：
@@ -183,13 +189,13 @@ EP（[第 08 篇](08-distributed-training.md#8-ep) 提过）把专家分散到�
 3. **Linear-2**：down 投影；
 4. **合并（combine）**：结果发回 token 原来的卡（all-to-all），按 $g$ 加权求和。
 
-**通信量**：每个 (token, 专家) 对，dispatch 发 $d$ 个元素，combine 回 $d$ 个元素。V4 报告的口径是 FP8 dispatch + BF16 combine 共 $3d$ 字节（报告里的 $h$ 即隐藏维），对应计算 $6\,d\,d_\text{ff}$ FLOPs。以 V3 为例，每 token 选 8 个专家，$d=7168$，每层每 token 约 $8 \times 3 \times 7168 \approx 172$ KB，58 层前向约 10 MB/token。
+**通信量**：每个 (token, 专家) 对，dispatch 发 $D$ 个元素，combine 回 $D$ 个元素。V4 报告的口径是 FP8 dispatch + BF16 combine 共 $3D$ 字节（报告里的 $h$ 即隐藏维），对应计算 $6\,D\,d_\text{ff}$ FLOPs。以 V3 为例，每 token 选 8 个专家，$D=7168$，每层每 token 约 $8 \times 3 \times 7168 \approx 172$ KB，58 层前向约 10 MB/token。
 
 **拓扑约束**：V3 限制每个 token 最多发到 4 个节点（按每个节点上最高的几个专家分数之和挑节点），先走 IB 到目标节点同编号卡，再走 NVLink 分发。这样 IB 上的流量有上界，报告称每 token 平均可在每节点选 3.2 个专家而不增加 NVLink 开销。
 
 **计算/通信重叠**：V4 报告给出完全隐藏通信的条件
 
-$$\frac{C}{B} \le \frac{V_\text{comp}}{V_\text{comm}} = \frac{6\,d\,d_\text{ff}}{3d} = 2\,d_\text{ff}$$
+$$\frac{C}{B} \le \frac{V_\text{comp}}{V_\text{comm}} = \frac{6\,D\,d_\text{ff}}{3D} = 2\,d_\text{ff}$$
 
 - $C$：峰值算力（FLOP/s）；$B$：互联带宽（字节/秒）；
 - V4-Pro 的 $d_\text{ff}=3072$，比值 6144 FLOPs/字节：每 1 GB/s 带宽能藏住约 6.1 TFLOP/s 计算。专家越小（$d_\text{ff}$ 越小），越难藏住通信——这是“细粒度专家”在系统侧的代价。
@@ -224,8 +230,8 @@ y.index_add_(0, flat_t[order], ys * g.reshape(-1)[order, None])  # combine
 
 ## 8. 推理时意味着什么
 
-- **显存按总参数算，计算按激活参数算**。V4-Pro 每 token 只算 49B，但 1.6T 参数（专家用 FP4）都要放进显存，单机放不下，必须多机 EP。Qwen4-35B-A3B 这类小 MoE 则能放进一张 H100 NVL（94 GB HBM3）：据 arXiv 2612.17856，用 FP8 权重、把 20.5 GB 的 n-gram 表放主机内存时，GPU 上权重为 39.7 GB。
-- **小 batch 时是显存带宽瓶颈**（[第 05 篇](05-gpu-performance-model.md)）：decode 时每个专家只收到几个 token，矩阵乘退化成矩阵-向量乘，读权重的时间决定速度。batch 增大后，越来越多专家被激活，每个专家收到的 token 越多，算术强度才上来——MoE 要靠大 batch 才“变稠密”。
+- **显存按总参数算，计算按激活参数算**。V4-Pro 每 token 只算 49B，但 1.6T 参数（专家用 FP4）都要放进显存，单机放不下，必须多机 EP。Qwen4-35B-A3B 这类小 MoE 则能放进一张 H100 NVL（94 GB）：据 arXiv 2612.17856，用 FP8 权重、把 20.5 GB 的 n-gram 表放主机内存时，GPU 上权重为 39.7 GB。
+- **批大小小时是显存带宽瓶颈**（[第 05 篇](05-gpu-performance-model.md)）：decode 时每个专家只收到几个 token，矩阵乘退化成矩阵-向量乘，读权重的时间决定速度。batch 增大后，越来越多专家被激活，每个专家收到的 token 越多，算术强度才上来——MoE 要靠大 batch 才“变稠密”。
 - **EP 用在服务中**：DeepSeek-V3 报告 §3.4 的部署：prefill 最小单元 4 节点 32 卡，注意力 TP4+SP 配 DP8，MoE 用 EP32；decode 最小单元 40 节点 320 卡，注意力 TP4+SP 配 DP80，MoE 用 EP320，每卡只放一个专家，其中 64 卡放冗余专家和共享专家。
 - **冗余专家**：线上统计每个专家的负载，周期性（报告举例每 10 分钟）把热门专家复制多份。V3 prefill 阶段设 32 个冗余专家。
 - **通信库**：[DeepEP](https://github.com/deepseek-ai/DeepEP) 提供 MoE dispatch/combine 的高吞吐与低延迟 all-to-all GPU kernel（含 FP8 dispatch）。vLLM、SGLang 的多机 MoE 部署都可接入。服务系统本身见 [第 07 篇](07-serving-systems.md)。
@@ -236,7 +242,7 @@ y.index_add_(0, flat_t[order], ys * g.reshape(-1)[order, None])  # combine
 <li>均衡：DeepSeek 用无辅助损失偏置 + 极小的序列级辅助损失，且不丢 token；Qwen3 公开 config 使用辅助损失系数 0.001。</li>
 <li>训练：EP 是主并行维度，限制每 token 跨节点数；all-to-all 与计算靠调度（DualPipe）或融合 kernel（V4 MegaMoE）重叠。</li>
 <li>稳定性：V4 报告把损失尖峰归因于 MoE 层的异常值，采用 Anticipatory Routing（用旧参数算路由）和 SwiGLU 截断（线性部分限制在 [−10, 10]）。</li>
-<li>推理：prefill 与 decode 分开部署，decode 用很大的 EP；热门专家冗余复制；专家权重低精度（V4 路由专家为 FP4）。RL 训练中 rollout 的小 batch MoE 推理是另一个瓶颈，见 <a href="../post-training-rl/">第 15 篇</a>。</li>
+<li>推理：prefill 与 decode 分开部署，decode 用很大的 EP；热门专家冗余复制；专家权重低精度（V4 路由专家为 FP4）。RL 训练中 rollout 的小 batch MoE 推理是另一个瓶颈，见 <a href="/llm-fundamentals/post-training-rl/">第 15 篇</a>。</li>
 </ul></div>
 
 ## 读论文时怎么定位
@@ -244,7 +250,7 @@ y.index_add_(0, flat_t[order], ys * g.reshape(-1)[order, None])  # combine
 MoE 论文通常改这几处之一：
 
 - **路由函数**（softmax/sigmoid、top-K 还是阈值、Hash 路由、按 token 选专家还是按专家选 token）：看它是否破坏因果性（推理时不能看到未来 token）、是否让负载更难控制。
-- **均衡方法**（辅助损失、偏置、容量）：看它在**多大 batch** 上统计负载——batch 级、序列级还是全局级，统计范围越小约束越强、对模型越伤。
+- **均衡方法**（辅助损失、偏置、容量）：看它在**多大范围**上统计负载——batch 级、序列级还是全局级，统计范围越小约束越强、对模型越伤。
 - **专家粒度与数量**：越细越难做 kernel 和通信（见 §6 的 $C/B \le 2d_\text{ff}$）。论文只报质量不报吞吐时要警惕。
 - **系统**（dispatch 实现、重叠、冗余专家）：看测试规模是否到多节点 EP，用的是 NVLink 全互联还是 IB。
 
@@ -252,10 +258,45 @@ MoE 论文通常改这几处之一：
 
 ## 动手练习
 
-1. 在 `09_moe.py` 中把 `gamma` 改为 0.001 和 0.1，各跑一次。**预期**（本机实测）：0.001 时 max/理想 = 1.11、CV 0.05，比默认 0.01（1.20）更好——这里负载差异本来只需要 ±0.15 的偏置，步长小反而振荡小；0.1 时 max/理想 = 2.44、CV 0.56，步长太大，偏置在过载/欠载之间来回跳。V4 也设为 0.001（报告 §4.2.2），但真实训练的步数和 batch 与这里完全不同，这个小实验只说明步长需要远小于偏置的有效范围。
-2. 按 DeepSeekMoE 的细粒度切分改第 15 行：`E` 改为 64、`FF` 改为 32、`K` 改为 8（专家数 ×4、每个专家缩到 1/4、激活数 ×4，总参数和每 token 计算量都不变）。**预期**（本机实测）：均衡前 max/理想 = 5.77、CV 1.16，比 16 专家（3.10）更不均衡；辅助损失后 1.18，偏置方法后 1.37（gamma=0.01）。专家越多，每个专家的负载统计越噪，均衡越难。
-3. 用表中数据验算 DeepSeek-V4-Flash：$d=4096$，专家中间维 2048，43 层，257 个专家/层，估算专家参数总量。**预期**：约 $3\times4096\times2048\times257\times43 \approx 278$B，接近 284B 总量。
-4. 用 §6 的公式估算：H800 FP8 稠密峰值按 H100 SXM 数据表（3958 TFLOP/s 含稀疏，稠密减半）约 2 PFLOP/s，DeepSeek-V3（$d_\text{ff}=2048$）在 IB 50 GB/s 下能否完全隐藏 EP 通信？**预期**：$C/B = 4\times10^{4}$ FLOPs/字节 > $2d_\text{ff}=4096$，不能，这就是 V3 需要 DualPipe 和节点数限制的原因。
+**练习 1：偏置步长。** 在 `09_moe.py` 中把 `gamma` 改为 0.001 和 0.1，各跑一次。**预期：**（本机实测，±0.05 内算对）：0.001 时 max/理想 = 1.11、CV 0.05；0.1 时 max/理想 = 2.44、CV 0.56；默认 0.01 为 1.20、CV 0.10。
+
+<details markdown="1"><summary>参考解答</summary>
+
+这个数据上负载差异只需要约 ±0.15 的偏置（默认运行打印的偏置范围 [-0.10, 0.19]）。步长 0.001 时 300 步最多移动 0.3，足够到位且振荡小；0.1 一步就超过所需范围，偏置在过载/欠载之间来回跳，负载反而更不均。V4 也设为 0.001（报告 §4.2.2），但真实训练的步数和批大小与这里不同，这个实验只说明步长要远小于偏置的有效范围。
+
+</details>
+
+**练习 2：细粒度专家。** 按 DeepSeekMoE 的细粒度切分改第 15 行：`E` 改为 64、`FF` 改为 32、`K` 改为 8（专家数 ×4、每个专家缩到 1/4、激活数 ×4，总参数和每 token 计算量都不变）。**预期：**（本机实测，±0.05）：均衡前 max/理想 = 5.77、CV 1.16；辅助损失后 1.18；偏置方法后 1.37（gamma=0.01）。
+
+<details markdown="1"><summary>参考解答</summary>
+
+理想负载变成 4096×8/64 = 512（不变），但每个专家只对应更窄的一块输入空间，有偏数据下最热门专家的相对负载更高（5.77 vs 3.10）。专家越多，每个专家的负载统计越噪，均衡越难；这也是 DeepSeek 在细粒度专家上需要专门均衡方法的原因。
+
+</details>
+
+**练习 3：验算 V4-Flash 专家参数。** 用表中数据验算 DeepSeek-V4-Flash：$D=4096$，专家中间维 2048，43 层，257 个专家/层，估算专家参数总量。**预期：**$3\times4096\times2048\times257\times43 \approx 278$B（277.8B），接近 284B 总量。
+
+<details markdown="1"><summary>参考解答</summary>
+
+每专家 $3\times4096\times2048=25{,}165{,}824$；× 257 = 6.468B/层；× 43 = 278.1B。这里假设所有 43 层都是 MoE 层（V4 前几层用 Hash 路由但仍是 MoE）；剩下约 6B 是注意力、嵌入和输出头。
+
+</details>
+
+**练习 4：能否隐藏 EP 通信。** 用 §6 的公式估算：H800 FP8 稠密峰值按 H100 SXM 数据表（3958 TFLOP/s 含稀疏，稠密减半）约 2 PFLOP/s，DeepSeek-V3（$d_\text{ff}=2048$）在 IB 50 GB/s 下能否完全隐藏 EP 通信？**预期：**$C/B \approx 4\times10^{4}$ FLOPs/字节 > $2d_\text{ff}=4096$，不能，差约 10 倍。
+
+<details markdown="1"><summary>参考解答</summary>
+
+$C/B = 1.979\times10^{15} / 5\times10^{10} \approx 39{,}580$ FLOPs/字节；$2d_\text{ff}=4096$；比值约 9.7。所以 V3 需要 DualPipe 把 all-to-all 与另一个微批的计算重叠，并限制每 token 最多 4 个节点来减少 IB 流量。
+
+</details>
+
+## 自检：你现在应该能
+
+- 从 config 的 `hidden_size`、`moe_intermediate_size`、专家数、层数，算出 DeepSeek-V3 MoE 专家参数约 656B、每 token 激活专家参数约 23B；
+- 说出 V3 的偏置 $b_i$ 只影响“选谁”，不影响门控权重，也不走梯度；
+- 用容量公式 $T\cdot K/E\times$ 容量因子 算出 4096 token、top-2、16 专家、容量因子 1.25 时每个专家最多 640 个分配；
+- 写出一个 (token, 专家) 对在 EP 中的通信字节（FP8 dispatch + BF16 combine = $3D$），并用 $C/B\le 2d_\text{ff}$ 判断能否隐藏通信；
+- 解释为什么小批大小 decode 时 MoE 是显存带宽瓶颈。
 
 ## 延伸阅读
 

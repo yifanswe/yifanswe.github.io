@@ -5,13 +5,24 @@
 任务：一位数加法 "a+b="（a、b 取 0–9，共 100 题）-> 答案数字串，答案由程序校验（可验证奖励，verifiable reward）。
 策略：一个 2 层的小 GPT（约 0.1M 参数），先做少量 SFT 让它"会格式、半会算"，再用 GRPO 拉高正确率。
 
-运行：python 15_grpo.py      （Apple Silicon CPU 约 10–20 秒）
+运行：python 15_grpo.py [--no-mask] [--sft-only]   （Apple Silicon CPU 约 10–20 秒）
+  --no-mask ：练习 1，prompt token 也算 SFT 损失
+  --sft-only：只跑 SFT 并打印 GRPO 前的贪心准确率
 """
-import math, random, time
+import argparse, math, random, sys, time
 import torch
 import torch.nn as nn
 import torch.nn.functional as F
 
+ap = argparse.ArgumentParser()
+ap.add_argument("--no-mask", action="store_true")
+ap.add_argument("--sft-only", action="store_true")
+ap.add_argument("--dynamic", action="store_true", help="练习 3：过采样 2x，只保留有效组")
+ap.add_argument("--beta", type=float, default=0.04)
+ap.add_argument("--mu", type=int, default=2)
+ap.add_argument("--lr", type=float, default=3e-4)
+ap.add_argument("--token-loss", action="store_true", help="练习 4：DAPO 式 token 级平均")
+ARGS = ap.parse_args()
 torch.manual_seed(0); random.seed(0)
 dev = "cpu"  # 模型很小，CPU 比 mps 的启动/同步开销更划算
 
@@ -71,6 +82,8 @@ def sft_batch(pairs):
         p, r = render(a, b), answer_ids(a, b)
         full = p + r
         lab = [-100] * len(p) + r              # 对齐 full：prompt 位置不算损失
+        if ARGS.no_mask:
+            lab = full[:]                      # 练习 1：不掩码，prompt 也算损失
         seqs.append(full); labs.append(lab)
     T = max(map(len, seqs))
     x = torch.tensor([s + [PAD] * (T - len(s)) for s in seqs], device=dev)
@@ -166,18 +179,29 @@ print("advant. :", [round(v, 3) for v in group_advantage(r_demo)[0].tolist()])
 ref = TinyGPT().to(dev); ref.load_state_dict(policy.state_dict()); ref.eval()   # 参考策略 = SFT 模型
 for p in ref.parameters(): p.requires_grad_(False)
 
-Q, G, EPS, BETA, MU, STEPS = 16, 8, 0.2, 0.04, 2, 300       # 每步 16 道题 × 每题 8 个回答；每批数据做 MU 次梯度更新
-opt = torch.optim.AdamW(policy.parameters(), lr=3e-4)
+Q, G, EPS, BETA, MU, STEPS = 16, 8, 0.2, ARGS.beta, ARGS.mu, 300       # 每步 16 道题 × 每题 8 个回答；每批数据做 MU 次梯度更新
+opt = torch.optim.AdamW(policy.parameters(), lr=ARGS.lr)
 print("\n=== 3. GRPO 训练（全部 100 道题；SFT 只见过其中 60 道） ===")
 print(f"step  训练奖励(区间均值)  有效组比例  greedy准确率(全100题)  KL(π||ref)  裁剪比例")
 print(f"   0      -          -         {greedy_acc(policy, ALL):.2f}")
-t0 = time.time(); hist = []
+if ARGS.sft_only:
+    print(f"[sft-only] no_mask={ARGS.no_mask}: SFT 见过的 60 题贪心准确率 {greedy_acc(policy, SFT_SET):.2f}，"
+          f"未见过的 40 题 {greedy_acc(policy, ALL[60:]):.2f}")
+    sys.exit(0)
+t0 = time.time(); hist = []; n_sampled = 0
 for step in range(1, STEPS + 1):
-    probs = random.choices(ALL, k=Q)
+    probs = random.choices(ALL, k=2 * Q if ARGS.dynamic else Q)
     prompts = [render(a, b) for a, b in probs for _ in range(G)]           # Q*G 条
     policy.eval(); resps, _ = rollout(policy, prompts); policy.train()
     rew = torch.tensor([verifier(a, b, resps[i * G + j]) for i, (a, b) in enumerate(probs)
-                        for j in range(G)]).view(Q, G)                      # [Q, G]
+                        for j in range(G)]).view(len(probs), G)             # [Q, G]
+    n_sampled += len(prompts)
+    if ARGS.dynamic:                                                        # 只保留 std>0 的组，最多 Q 组
+        keep = [i for i in range(len(probs)) if rew[i].std() > 0][:Q] or [0]
+        probs = [probs[i] for i in keep]
+        prompts = [prompts[i * G + j] for i in keep for j in range(G)]
+        resps = [resps[i * G + j] for i in keep for j in range(G)]
+        rew = rew[keep]
     A = group_advantage(rew).view(-1, 1)                                    # [Q*G, 1] 广播到每个 token
     with torch.no_grad():
         old_lp, mask = seq_logprobs(policy, prompts, resps)                 # π_old，[N, R]
@@ -191,6 +215,8 @@ for step in range(1, STEPS + 1):
         per_tok = -(surr - BETA * kl)
         # 原版 GRPO：先在每个回答内按 token 平均，再在回答间平均
         loss = ((per_tok * mask).sum(1) / mask.sum(1)).mean()
+        if ARGS.token_loss:
+            loss = (per_tok * mask).sum() / mask.sum()                      # DAPO：所有 token 一起平均
         opt.zero_grad(); loss.backward()
         torch.nn.utils.clip_grad_norm_(policy.parameters(), 1.0); opt.step()
     hist.append((rew.mean().item(), (rew.std(1) > 0).float().mean().item()))
@@ -200,7 +226,7 @@ for step in range(1, STEPS + 1):
         klm = ((kl * mask).sum() / mask.sum()).item()
         print(f"{step:4d}    {rm:.3f}     {valid:.2f}          {greedy_acc(policy, ALL):.2f}"
               f"             {klm:.4f}     {clipped:.3f}")
-print(f"GRPO {STEPS} 步用时 {time.time() - t0:.1f}s")
+print(f"GRPO {STEPS} 步用时 {time.time() - t0:.1f}s，累计采样回答 {n_sampled} 条")
 
 # ======================= 4. 训练/推理数值不一致 + TIS =======================
 print("\n=== 4. 采样端用 bfloat16、训练端用 float32：同一权重、同一回答，logprob 不同 ===")

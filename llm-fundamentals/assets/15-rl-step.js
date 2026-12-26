@@ -101,11 +101,12 @@
     var COL = { roll: "#64b5f6", rew: "#ffb74d", train: "#81c784", sync: "#ba68c8" };
     var NAME = { roll: "rollout", rew: "奖励", train: "训练", sync: "同步权重" };
     function draw() {
-      var W = 680, LH = 70, H = 40 + lanes.length * (LH + 16) + 24, x0 = 110, sc = (W - x0 - 10) / tEnd;
+      var W = 680, LH = 70, H = 40 + lanes.length * (LH + 16) + 40, x0 = 110, sc = (W - x0 - 10) / tEnd;
       var svg = el("svg", { viewBox: "0 0 " + W + " " + H, width: "100%" });
       lanes.forEach(function (ln, li) {
         var y = 30 + li * (LH + 16);
-        svg.appendChild(el("text", { x: 4, y: y + LH / 2 + 4, "font-size": 12 }, ln.name));
+        var nm = ln.name.split("（"); svg.appendChild(el("text", { x: 4, y: y + LH / 2 + (nm.length > 1 ? -4 : 4), "font-size": 12 }, nm[0]));
+        if (nm.length > 1) svg.appendChild(el("text", { x: 4, y: y + LH / 2 + 12, "font-size": 11, fill: "#555" }, "（" + nm[1]));
         svg.appendChild(el("rect", { x: x0, y: y, width: W - x0 - 10, height: LH, fill: "#f5f5f5" }));
         ln.blocks.forEach(function (b) {
           if (b.t0 > st.t) return;
@@ -127,9 +128,9 @@
           }
         });
       });
-      var cx = x0 + st.t * sc; svg.appendChild(el("line", { x1: cx, y1: 24, x2: cx, y2: H - 22, stroke: "#333", "stroke-dasharray": "3,3" }));
-      var lx = x0; ["roll", "rew", "train", "sync"].forEach(function (k) { svg.appendChild(el("rect", { x: lx, y: H - 14, width: 12, height: 10, fill: COL[k] })); svg.appendChild(el("text", { x: lx + 16, y: H - 5, "font-size": 11 }, NAME[k])); lx += 90; });
-      svg.appendChild(el("text", { x: lx + 10, y: H - 5, "font-size": 11, fill: "#555" }, "块高度 = GPU 利用率；细条 = GPU 空闲"));
+      var cx = x0 + st.t * sc; svg.appendChild(el("line", { x1: cx, y1: 24, x2: cx, y2: H - 38, stroke: "#333", "stroke-dasharray": "3,3" }));
+      var lx = x0; ["roll", "rew", "train", "sync"].forEach(function (k) { svg.appendChild(el("rect", { x: lx, y: H - 30, width: 12, height: 10, fill: COL[k] })); svg.appendChild(el("text", { x: lx + 16, y: H - 21, "font-size": 11 }, NAME[k])); lx += 90; });
+      svg.appendChild(el("text", { x: x0, y: H - 5, "font-size": 11, fill: "#555" }, "块高度 = GPU 利用率；细条 = GPU 空闲"));
       svg.appendChild(el("text", { x: x0, y: 16, "font-size": 11, fill: "#555" }, "时间 →  t = " + st.t.toFixed(0) + " / " + tEnd.toFixed(0)));
       holder.innerHTML = ""; holder.appendChild(svg);
     }

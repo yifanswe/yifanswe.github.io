@@ -57,6 +57,23 @@ print("f =", f.item(), " autograd:", w.grad.tolist(), " 手算:", (2 * (w.detach
 w2 = w.detach() - 0.01 * w.grad
 print("沿负梯度走 0.01 后 f =", ((w2 @ x - y) ** 2).item())
 
+print("== 6b. 对矩阵求梯度：f(W) = 0.5 * ||W x - y||^2，∇_W f = (W x - y) x^T")
+torch.manual_seed(0)
+Wm = torch.randn(3, 4, requires_grad=True)   # W: [out=3, in=4]（列向量写法）
+xv = torch.randn(4)                          # x: [4]
+yv = torch.randn(3)                          # y: [3]
+fm = 0.5 * ((Wm @ xv - yv) ** 2).sum()
+fm.backward()
+r = (Wm.detach() @ xv - yv)                  # 残差 r: [3]
+manual = torch.outer(r, xv)                  # r x^T: [3, 4]，与 W 同形状
+print("grad shape", tuple(Wm.grad.shape), " autograd 与 (Wx-y)x^T 最大差:", (Wm.grad - manual).abs().max().item())
+# 行向量写法：一批 B 个样本 X: [B, in]，W: [in, out]，Y = X W；f = 0.5*||XW - Y||^2 -> ∇_W = X^T (XW - Y)
+Xb = torch.randn(5, 4); Yb = torch.randn(5, 3)
+Wr = torch.randn(4, 3, requires_grad=True)   # W: [in=4, out=3]
+(0.5 * ((Xb @ Wr - Yb) ** 2).sum()).backward()
+print("行向量批量版 grad shape", tuple(Wr.grad.shape), " 与 X^T(XW-Y) 最大差:",
+      (Wr.grad - Xb.T @ (Xb @ Wr.detach() - Yb)).abs().max().item())
+
 print("== 7. matmul FLOPs = 2mnk，实测吞吐")
 dev = "mps" if torch.backends.mps.is_available() else "cpu"
 m = n = k_ = 4096

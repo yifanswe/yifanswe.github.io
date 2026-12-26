@@ -44,11 +44,17 @@
         (st.tp * st.pp > 1 && st.tp > 1 && (gpn % st.tp) ? "" : "");
       holder.innerHTML = "";
       var cols = st.tp * st.pp, rows = st.dp;
-      var W = Math.max(320, holder.clientWidth || 640), cw = Math.min(70, (W - 60) / cols), ch = 46;
-      var svg = el("svg", { viewBox: "0 0 " + (60 + cols * cw) + " " + (30 + rows * (ch + 6)), width: "100%" });
+      // 窄屏自适应：格子太窄时减少格内文字，阶段标题缩写，右侧留白防裁切
+      var W = Math.max(300, holder.clientWidth || 640), cw = Math.min(70, (W - 68) / cols);
+      var lvl = cw >= 52 ? 3 : (cw >= 28 ? 1 : 0);
+      var ch = lvl === 3 ? 46 : (lvl === 1 ? 28 : 18);
+      var svg = el("svg", { viewBox: "0 0 " + (68 + cols * cw) + " " + (30 + rows * (ch + 6)), width: "100%" });
       var colors = ["#e3f2fd", "#fce4ec", "#e8f5e9", "#fff3e0", "#ede7f6", "#e0f7fa", "#f9fbe7", "#efebe9"];
       for (var pp = 0; pp < st.pp; pp++) {
-        svg.appendChild(el("text", { x: 60 + (pp * st.tp + st.tp / 2) * cw, y: 14, "text-anchor": "middle", "font-size": 11 }, "PP 阶段 " + pp + "（层 " + Math.round(pp * st.L / st.pp) + "–" + (Math.round((pp + 1) * st.L / st.pp) - 1) + "）"));
+        var sw = st.tp * cw, lab = null;
+        if (sw >= 140) lab = "PP 阶段 " + pp + "（层 " + Math.round(pp * st.L / st.pp) + "–" + (Math.round((pp + 1) * st.L / st.pp) - 1) + "）";
+        else if (sw >= 30) lab = "PP" + pp;
+        if (lab) svg.appendChild(el("text", { x: 60 + (pp * st.tp + st.tp / 2) * cw, y: 14, "text-anchor": "middle", "font-size": 11 }, lab));
       }
       for (var d = 0; d < rows; d++) {
         svg.appendChild(el("text", { x: 2, y: 24 + d * (ch + 6) + ch / 2 + 4, "font-size": 11 }, "DP 副本 " + d));
@@ -56,15 +62,19 @@
           var ppi = Math.floor(c / st.tp), tpi = c % st.tp;
           var rank = d * cols + c;
           var x = 60 + c * cw, y = 22 + d * (ch + 6);
-          svg.appendChild(el("rect", { x: x + 1, y: y, width: cw - 2, height: ch, rx: 4, fill: colors[ppi % 8], stroke: Math.floor(rank / gpn) % 2 ? "#555" : "#999", "stroke-width": 1 }));
-          svg.appendChild(el("text", { x: x + cw / 2, y: y + 15, "text-anchor": "middle", "font-size": 10 }, "GPU" + rank));
-          svg.appendChild(el("text", { x: x + cw / 2, y: y + 29, "text-anchor": "middle", "font-size": 9 }, "TP " + tpi + "/" + st.tp));
-          svg.appendChild(el("text", { x: x + cw / 2, y: y + 41, "text-anchor": "middle", "font-size": 9 }, "节点" + Math.floor(rank / gpn)));
+          svg.appendChild(el("rect", { x: x + 1, y: y, width: Math.max(1, cw - 2), height: ch, rx: Math.min(4, cw / 4), fill: colors[ppi % 8], stroke: Math.floor(rank / gpn) % 2 ? "#555" : "#999", "stroke-width": 1 }));
+          if (lvl === 3) {
+            svg.appendChild(el("text", { x: x + cw / 2, y: y + 15, "text-anchor": "middle", "font-size": 10 }, "GPU" + rank));
+            svg.appendChild(el("text", { x: x + cw / 2, y: y + 29, "text-anchor": "middle", "font-size": 9 }, "TP " + tpi + "/" + st.tp));
+            svg.appendChild(el("text", { x: x + cw / 2, y: y + 41, "text-anchor": "middle", "font-size": 9 }, "节点" + Math.floor(rank / gpn)));
+          } else if (lvl === 1) {
+            svg.appendChild(el("text", { x: x + cw / 2, y: y + 18, "text-anchor": "middle", "font-size": 9 }, String(rank)));
+          }
         }
       }
       holder.appendChild(svg);
       var note = document.createElement("div"); note.style.fontSize = "13px"; note.style.color = "#555";
-      note.textContent = "同一行同一 PP 阶段的格子组成一个 TP 组（每层做 all-reduce，应在节点内）；同一列的格子组成 DP 组（每步同步梯度）；相邻 PP 阶段之间只传激活。" +
+      note.textContent = (lvl < 3 ? "（屏幕较窄，格内只显示 GPU 编号或不显示；加宽窗口可看到 TP 序号和节点号。）" : "") + "同一行同一 PP 阶段的格子组成一个 TP 组（每层做 all-reduce，应在节点内）；同一列的格子组成 DP 组（每步同步梯度）；相邻 PP 阶段之间只传激活。" +
         (st.tp > 1 && (rank0Cross()) ? " 注意：当前 TP 组跨了节点，TP 通信会走 InfiniBand，通常要避免。" : "");
       holder.appendChild(note);
       function rank0Cross() { return st.tp > gpn; }

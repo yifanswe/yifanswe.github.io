@@ -19,6 +19,7 @@ Interactive figures: raw HTML <div class="viz" id="..."></div> plus
 Usage:  python tools/llm_fundamentals/build.py      (needs python-markdown)
 """
 import html
+import textwrap
 import re
 from pathlib import Path
 
@@ -52,6 +53,14 @@ HEAD = """<!DOCTYPE html>
     <script defer src="/vendor/katex/katex.min.js"></script>
     <script defer src="/vendor/katex/auto-render.min.js"></script>
     <script defer src="/llm-fundamentals/assets/math-init.js"></script>
+<style>
+@media (max-width: 640px) {{
+  .article-content figure {{ overflow-x: auto; -webkit-overflow-scrolling: touch; }}
+  .article-content figure > svg {{ min-width: 560px; height: auto; }}
+  .article-content .viz {{ overflow-x: auto; -webkit-overflow-scrolling: touch; }}
+  .article-content .viz svg {{ min-width: 560px; }}
+}}
+</style>
 </head>
 <body>
 <div class="container">
@@ -124,10 +133,34 @@ def render_md(body, docs, prefix):
         return f"]({prefix}/{SLUG}/{d['slug']}/{anchor})"
 
     body = re.sub(r"\]\(([0-9]{2}[a-z]?-[\w-]+\.md)(#[^)]*)?\)", link, body)
+    # 4) <details> blocks (often indented inside list items): render their inner Markdown
+    #    separately so code blocks / bold / links inside collapsed solutions work everywhere.
+    def details(m):
+        indent, attrs, summary, inner = m.group(1), m.group(2), m.group(3), m.group(4)
+        inner = textwrap.dedent(inner.strip("\n").expandtabs()) if inner.strip() else ""
+        lines = inner.split("\n")
+        if lines and lines[0].strip() and not lines[0].startswith(" "):
+            inner = lines[0] + "\n" + textwrap.dedent("\n".join(lines[1:]))
+        attrs = re.sub(r'\s*markdown="1"', "", attrs)
+        rendered = markdown.markdown(inner, extensions=["extra", "sane_lists"])
+        if prefix:
+            rendered = re.sub(r'href="/(?!zh/)(?=llm-fundamentals/(?!code/|assets/))', 'href="/zh/', rendered)
+        return indent + keep(f"<details{attrs}><summary>{summary}</summary>\n{rendered}\n</details>")
+
+    _dre = re.compile(r"^([ \t]*)<details([^>]*)>\s*<summary>(.*?)</summary>(.*?)</details>[ \t]*$", re.S | re.M)
+    _parts, _pos = [], 0
+    for _m in list(_dre.finditer(body)):
+        _parts.append(body[_pos:_m.start()])
+        _parts.append(details(_m))
+        _pos = _m.end()
+    body = "".join(_parts) + body[_pos:]
     out = markdown.markdown(body, extensions=["extra", "toc", "sane_lists"])
+    out = re.sub(r"<p>(\x00\d+\x00)</p>", r"\1", out)
     if prefix:
         out = re.sub(r'href="/(?!zh/)(?=llm-fundamentals/(?!code/|assets/))', 'href="/zh/', out)
-    return re.sub(r"\x00(\d+)\x00", lambda m: stash[int(m.group(1))], out)
+    while "\x00" in out:
+        out = re.sub(r"\x00(\d+)\x00", lambda m: stash[int(m.group(1))], out)
+    return out
 
 
 def page(doc, docs, zh):

@@ -13,12 +13,12 @@ date: 2026/12/26
 - 线性注意力怎么从 softmax 注意力推出来，状态矩阵 $S$ 是什么、形状多大；
 - 为什么最朴素的线性注意力效果差（记忆只能加、不能改，key 一多就互相串扰）；
 - 门控衰减、delta 规则、Gated DeltaNet、KDA 各自修了什么；
-- 训练时为什么要用"分块并行"形式；
+- 训练时为什么要用"分块并行"形式，DeltaNet 的分块形式怎么推；
 - 为什么生产模型都保留 1/4 的全注意力层，以及 vLLM 怎么给这种混合模型管缓存。
 
-读完你能自己写出线性注意力的三种等价形式和 DeltaNet 递推，并用一个关联回忆实验量化"固定大小状态能记多少"。
+读完你能自己写出线性注意力的三种等价形式、DeltaNet 的递推与分块（WY）形式并对拍到 1e-6，并用一个关联回忆实验量化"固定大小状态能记多少"。
 
-预计用时：阅读 3 小时，动手 3 小时（含练习）。
+**预计用时：** 全篇约 6 小时（阅读 3 + 动手 3）；两周核心路线只读其中一部分，见 [00 篇路线图](00-overview.md)。
 
 前置：[第 2 篇](02-gpt-from-scratch.md)的注意力公式、[第 4 篇](04-inference-kv-cache.md)的 KV 缓存；"梯度下降""损失"不熟先读 [机器学习从零开始](01a-ml-basics.md)，本篇 delta 规则的推导会用到"对一个平方误差做一步梯度下降"。
 
@@ -26,7 +26,7 @@ date: 2026/12/26
 
 ## 从 softmax 注意力到一个 d×d 的状态
 
-单头因果注意力，第 $t$ 个位置的输出（形状记号：$q_t, k_j, v_j \in \mathbb{R}^d$）：
+单头因果注意力，第 $t$ 个位置的输出（$T$ 为序列长度，$t \le T$；形状记号：$q_t, k_j, v_j \in \mathbb{R}^{d}$，$d$ 即头维度 $d_h$）：
 
 $$
 o_t = \sum_{j=1}^{t} \frac{\exp(q_t^\top k_j)}{\sum_{l \le t}\exp(q_t^\top k_l)}\, v_j
@@ -50,9 +50,11 @@ $$
 - $S_t$：形状 `[d_v, d_k]`，**与序列长度无关**；
 - decode 每步：一次外积加到 $S$ 上（写），一次矩阵乘向量（读），都是 $O(d^2)$。
 
-所以线性注意力就是一个状态为矩阵的循环网络（RNN）。对比：softmax 注意力 decode 第 $t$ 步要读 $2td$ 个数；线性注意力永远读写 $d^2$ 个数。代码实测（$L=256, d=32$）：状态 1024 个数，同长度的 KV 缓存 16384 个数，而且后者随 $L$ 继续增长。
+此处沿用论文（DeltaNet、GDN、Songlin Yang 博客）的列向量写法：$q_t, k_t, v_t$ 是列向量，$S$ 为 `[d_v, d_k]`，读出写成 $S q_t$。换成本系列的行向量约定 $y = xW$，就是 $o_t = q_t S^\top$，$S^\top$ 为 `[d_k, d_v]`（即 W:[in,out]）。代码里的 `S @ q` 与论文一致。
 
-整段序列一起算时（训练、prefill），同一件事可以写成矩阵形式 $O = (QK^\top \odot M)V$，$M$ 是下三角的因果掩码，形状 `[L, L]`。这是"并行形式"，$O(L^2 d)$，和 softmax 注意力一样，只是少了 softmax。
+所以线性注意力就是一个状态为矩阵的循环网络（RNN）。对比：softmax 注意力 decode 第 $t$ 步要读 $2td$ 个数；线性注意力永远读写 $d^2$ 个数。代码实测（$T=256, d=32$）：状态 1024 个数，同长度的 KV 缓存 16384 个数，而且后者随 $T$ 继续增长。
+
+整段序列一起算时（训练、prefill），同一件事可以写成矩阵形式 $O = (QK^\top \odot M)V$（这里 $Q,K,V$ 是 `[T, d]`，每行一个 token，已是行向量形式），$M$ 是下三角因果掩码，形状 `[T, T]`。这是"并行形式"，$O(T^2 d)$，和 softmax 注意力一样，只是少了 softmax。
 
 <figure>
 <svg viewBox="0 0 720 200" width="100%" xmlns="http://www.w3.org/2000/svg" font-size="12">
@@ -73,10 +75,10 @@ $$
 完整代码：[13_linear_attention.py](https://github.com/Folobe26/yifanswe.github.io/blob/master/llm-fundamentals/code/13_linear_attention.py)。核心是递推形式和分块形式：
 
 ```python
-def linear_attention_recurrent(Q, K, V):          # Q, K, V: [L, d]
+def linear_attention_recurrent(Q, K, V):          # Q, K, V: [T, d]
     S = torch.zeros(V.shape[1], K.shape[1])       # S: [d_v, d_k]
     out = []
-    for t in range(L):
+    for t in range(T):
         S = S + torch.outer(V[t], K[t])           # 写：外积
         out.append(S @ Q[t])                      # 读：[d_v]
     return torch.stack(out)
@@ -85,7 +87,7 @@ def linear_attention_chunkwise(Q, K, V, C=16):
     S = torch.zeros(V.shape[1], K.shape[1])
     Mc = torch.tril(torch.ones(C, C))
     out = []
-    for s in range(0, L, C):
+    for s in range(0, T, C):
         q, k, v = Q[s:s+C], K[s:s+C], V[s:s+C]    # 各 [C, d]
         inter = q @ S.T                           # 之前所有块经状态贡献 [C, d_v]
         intra = ((q @ k.T) * Mc) @ v              # 块内因果部分，矩阵乘 [C, d_v]
@@ -97,7 +99,7 @@ def linear_attention_chunkwise(Q, K, V, C=16):
 真实输出（float64）：
 
 ```text
-[形式等价] L=256, d=32: max|parallel-recurrent|=3.98e-13, max|parallel-chunkwise|=2.56e-13
+[形式等价] T=256, d=32: max|parallel-recurrent|=3.98e-13, max|parallel-chunkwise|=2.56e-13
 ```
 
 三者差别只在舍入误差。
@@ -105,10 +107,10 @@ def linear_attention_chunkwise(Q, K, V, C=16):
 ### 为什么训练要用分块形式
 
 - **递推形式**：一个 token 一个 token 地循环，每步是 `[d] × [d]` 的小运算。GPU 的张量核（[第 5 篇](05-gpu-performance-model.md)）擅长大矩阵乘，这种逐步循环几乎用不上算力，训练时没法接受。
-- **并行形式**：全是大矩阵乘，但 $O(L^2)$，失去了线性注意力的意义。
-- **分块形式**：长度 $L$ 切成 $L/C$ 块。块内用并行形式（`[C, C]` 的矩阵乘，GPU 友好），块间只传递一次状态 $S$。总成本 $O(L C d + L d^2)$，块数步的串行循环。这是 [flash-linear-attention](https://github.com/fla-org/flash-linear-attention) 等库的训练 kernel 的基本结构。
+- **并行形式**：全是大矩阵乘，但 $O(T^2)$，失去了线性注意力的意义。
+- **分块形式**：长度 $T$ 切成 $T/C$ 块。块内用并行形式（`[C, C]` 的矩阵乘，GPU 友好），块间只传递一次状态 $S$。总成本 $O(T C d + T d^2)$，串行步数从 $T$ 降到 $T/C$。这是 [flash-linear-attention](https://github.com/fla-org/flash-linear-attention) 等库的训练 kernel 的基本结构。
 
-对朴素线性注意力，块内是简单的矩阵乘；对 DeltaNet，状态更新 $S$ 依赖 $S$ 自己（见下文），块内要解一个下三角方程组，Songlin Yang 的 Part II 讲了用 WY 表示把它变成矩阵乘的方法。这里只要记住结论：**DeltaNet 类模型能训练，靠的是专门的分块并行算法和 kernel**，这也是 Kimi 报告为 KDA 专门写了分块算法的原因。
+对朴素线性注意力，块内是简单的矩阵乘；对 DeltaNet，状态更新依赖 $S$ 自己，块内要解一个下三角方程组——下文"DeltaNet 的分块形式"一节给出完整推导和代码。
 
 ## 朴素线性注意力为什么不够好：记忆只能叠加
 
@@ -148,7 +150,7 @@ $$
 两种看法：
 
 1. **擦除 + 写入**：令 $v^{\text{old}} = S_{t-1}k_t$，上式等于 $S_t = S_{t-1} - v^{\text{old}}k_t^\top + \big((1-\beta_t)v^{\text{old}} + \beta_t v_t\big)k_t^\top$。$\beta_t=1$ 时就是把 $k_t$ 对应的旧值整个替换成新值。
-2. **在线回归**：把 $S$ 当作一个线性模型的参数，目标是让 $S k_t \approx v_t$。对平方误差 $\tfrac12\lVert S k_t - v_t\rVert^2$ 求梯度是 $(S k_t - v_t)k_t^\top$，学习率取 $\beta_t$ 做一步梯度下降，就得到上式。朴素线性注意力对应的是一个线性损失 $-\langle S k_t, v_t\rangle$ 的梯度步，它不看"已经存了什么"，只管往上加。
+2. **在线回归**：把 $S$ 当作一个线性模型的参数，目标是让 $S k_t \approx v_t$。对平方误差 $\tfrac12\lVert S k_t - v_t\rVert^2$ 求梯度是 $(S k_t - v_t)k_t^\top$（对矩阵求梯度的规则：$\partial \tfrac12\lVert Sk-v\rVert^2/\partial S = (Sk-v)k^\top$，形状和 $S$ 一样 `[d_v, d_k]`；推导见 [第 1 篇「对矩阵求梯度」一节](01-linear-algebra-refresher.md)），学习率取 $\beta_t$ 做一步梯度下降，就得到上式。朴素线性注意力对应的是一个线性损失 $-\langle S k_t, v_t\rangle$ 的梯度步，它不看"已经存了什么"，只管往上加。
 
 代码：
 
@@ -156,7 +158,7 @@ $$
 def deltanet_recurrent(Q, K, V, beta, alpha=None):
     S = torch.zeros(V.shape[1], K.shape[1])            # [d_v, d_k]
     out = []
-    for t in range(L):
+    for t in range(T):
         if alpha is not None:                          # Gated DeltaNet：先整体衰减
             S = alpha[t] * S
         pred = S @ K[t]                                # 记忆对 k_t 的当前读数 [d_v]
@@ -164,6 +166,79 @@ def deltanet_recurrent(Q, K, V, beta, alpha=None):
         out.append(S @ Q[t])
     return torch.stack(out)
 ```
+
+### DeltaNet 的分块形式：从递推到 WY 表示
+
+训练时要用分块形式，但 DeltaNet 的更新里 $S_{t-1}$ 出现在误差项 $S_{t-1}k_t$ 里，不能像朴素线性注意力那样"整块 $V^\top K$ 一次加进去"。下面按 Songlin Yang 的 [Part II](https://sustcsonglin.github.io/blog/2024/deltanet-2/) 和论文 [arXiv 2406.06484](https://arxiv.org/abs/2406.06484)（Parallelizing Linear Transformers with the Delta Rule over Sequence Length）推一遍。记号仍是列向量，$S$ 为 `[d_v, d_k]`，$k_t$ 已做 L2 归一化。
+
+**第 1 步：写成"乘一个转移矩阵 + 加一项"。** 展开更新：
+
+$$
+S_t = S_{t-1}\,(I - \beta_t k_t k_t^\top) + \beta_t v_t k_t^\top
+$$
+
+$I - \beta_t k_t k_t^\top$ 是 `[d_k, d_k]` 的"单位阵减秩 1"。把它连乘 $C$ 次再存下来是 $O(C d^3)$ 的稠密乘法，不可接受。
+
+**第 2 步：块内的状态只是"外积之和"。** 取一块（块内位置 $r = 1..C$，块起点状态记为 $S_0$）。归纳可证（博客 Part II 给了证明），块内任一位置的状态都能写成
+
+$$
+S_r = S_0 \Big(I - \sum_{i=1}^{r} w_i k_i^\top\Big) + \sum_{i=1}^{r} u_i k_i^\top
+$$
+
+其中 $w_i \in \mathbb{R}^{d_k}$、$u_i \in \mathbb{R}^{d_v}$ 满足
+
+$$
+w_r = \beta_r\Big(k_r - \sum_{i<r} w_i\,(k_i^\top k_r)\Big),\qquad
+u_r = \beta_r\Big(v_r - \sum_{i<r} u_i\,(k_i^\top k_r)\Big)
+$$
+
+这就是 WY 表示：连乘的 Householder 式矩阵 $\prod (I-\beta k k^\top)$ 被压成 $I - W^\top K$，只需存 $C$ 个向量。
+
+**第 3 步：把递推变成一次三角求逆。** 把 $w_r$ 的式子按行堆起来（$W, K$ 都是 `[C, d_k]`，每行一个位置）：$W = \mathrm{diag}(\beta)K - \mathrm{tril}(\mathrm{diag}(\beta) K K^\top, -1)\,W$，即
+
+$$
+\big(I + A\big)\,W = \mathrm{diag}(\beta) K,\qquad A = \mathrm{tril}\big(\mathrm{diag}(\beta)\,K K^\top,\,-1\big)\ \ [C, C]
+$$
+
+$$
+W = (I+A)^{-1}\mathrm{diag}(\beta)K\ \ [C, d_k],\qquad U = (I+A)^{-1}\mathrm{diag}(\beta)V\ \ [C, d_v]
+$$
+
+$A$ 严格下三角（$\mathrm{tril}(\cdot,-1)$ 只留对角线以下），所以 $I + A$ 是对角为 1 的下三角阵，求逆用前代即可（博客称之为 UT 变换；博客写作 $T=(I-A')^{-1}$（博客的 $T$ 是矩阵，与本系列表示序列长度的 $T$ 无关）、$A'=\mathrm{tril}(-\mathrm{diag}(\beta)KK^\top,-1)$，与这里只差一个符号约定）。这一步是 $O(C^2 d + C^3)$，全是小矩阵运算。
+
+**第 4 步：块输出和块末状态。** 令 $U' = U - W S_0^\top$（`[C, d_v]`，"新值减去旧状态已经能预测的部分"），则
+
+$$
+O = Q S_0^\top + \big(QK^\top \odot M\big)\,U' \ \ [C, d_v],\qquad S_{\text{next}} = S_0 + U'^\top K \ \ [d_v, d_k]
+$$
+
+$M$ 是含对角线的下三角掩码。和朴素线性注意力的分块形式逐项对比：只是把 $V$ 换成了 $U'$。所以 DeltaNet 的训练 kernel = "块内三角求逆造 $U', W$" + "和线性注意力一样的矩阵乘"。
+
+```python
+def deltanet_chunkwise(Q, K, V, beta, C=16):      # Q,K,V: [T, d]; beta: [T]
+    S = torch.zeros(V.shape[1], K.shape[1])        # [d_v, d_k]
+    out = []
+    for s0 in range(0, T, C):
+        q, k, v, b = Q[s0:s0+C], K[s0:s0+C], V[s0:s0+C], beta[s0:s0+C]
+        c = len(q)
+        A = torch.tril((b[:, None] * k) @ k.T, -1)                 # [c, c] 严格下三角
+        Tm = torch.linalg.solve_triangular(torch.eye(c) + A, torch.eye(c), upper=False)
+        W = Tm @ (b[:, None] * k)                                  # [c, d_k]
+        U = Tm @ (b[:, None] * v)                                  # [c, d_v]
+        Up = U - W @ S.T                                           # [c, d_v]
+        out.append(q @ S.T + ((q @ k.T) * torch.tril(torch.ones(c, c))) @ Up)
+        S = S + Up.T @ k                                           # [d_v, d_k]
+    return torch.cat(out)
+```
+
+和逐 token 递推 `deltanet_recurrent` 对拍（$T=256$、$d=32$、$C=16$、$\beta\sim U(0,1)$、key 单位长度），真实输出：
+
+```text
+[DeltaNet 分块=递推] float64, T=256, d=32, C=16: max|chunk-rec|=8.88e-15, max|o|=15.71
+[DeltaNet 分块=递推] float32, T=256, d=32, C=16: max|chunk-rec|=4.77e-06, max|o|=16.03
+```
+
+float64 下只差舍入，float32 下约 $5\times10^{-6}$（输出量级 16，相对误差约 $3\times10^{-7}$）。Gated DeltaNet 论文和 Kimi Linear 报告分别给出了带衰减的分块算法（在此基础上加入累积衰减因子，本篇不展开）；Part II 的 Triton 实现在 [flash-linear-attention](https://github.com/fla-org/flash-linear-attention)。
 
 ## 修法三：两个一起——Gated DeltaNet
 
@@ -222,6 +297,8 @@ Kimi Linear 技术报告（[arXiv 2510.26692](https://arxiv.org/abs/2510.26692)�
 
 同一串写入（4 个不同的 key，其中 key0 被反复改写为新值）分别进入线性注意力和 DeltaNet。蓝色为正、红色为负；下方柱状图比较用刚写入的 key 读出的向量（蓝）和正确 value（灰）。拖 β 看写入强度的影响。
 
+试一试：把 β 调到 1，预测 key0 第二次写入后 DeltaNet 读出的柱状图是否与新 value 完全重合（预期重合，因为 β=1 时旧值被整个替换；线性注意力则是新旧相加），再看图核对；然后把 β 调到 0.5，预期 DeltaNet 读出正好是"写入前的读数"和新 value 的平均（$S k = (1-\beta)S_{\text{old}}k + \beta v$）。
+
 <div class="viz" id="state-update"></div>
 <script src="/llm-fundamentals/assets/13-state-update.js"></script>
 
@@ -242,7 +319,7 @@ Kimi Linear 技术报告（[arXiv 2510.26692](https://arxiv.org/abs/2510.26692)�
 
 Kimi 报告比较过逐层交替和逐头混合两种方式，选了逐层（报告称在简单性和训练稳定性上更好），3:1 是他们实验里质量-吞吐权衡最好的比例。
 
-一个值得注意的细节：Kimi Linear 的 MLA 层完全不用位置编码，把"位置和近因偏好"全部交给 KDA——带衰减的递推天然知道"谁更近"。这也说明在混合架构里，线性层不只是"便宜的注意力"，还承担了位置编码的角色（RoPE 见 [第 10 篇](10-positional-encoding-long-context.md)）。
+Kimi Linear 的 MLA 层完全不用位置编码，把"位置和近因偏好"全部交给 KDA——带衰减的递推天然知道"谁更近"。所以在混合架构里，线性层不只是"便宜的注意力"，还承担了位置编码的角色（RoPE 见 [第 10 篇](10-positional-encoding-long-context.md)）。
 
 ## serving 时的变化
 
@@ -277,14 +354,71 @@ Kimi 报告比较过逐层交替和逐头混合两种方式，选了逐层（报
 
 ## 动手练习
 
-1. **加门控**：用 `deltanet_recurrent(..., alpha=...)` 做覆盖写实验，取 $\alpha_t = 0.9$（常数），比较读出与新值/旧值的余弦。预期：与旧值的余弦进一步下降，但与新值的余弦也会因衰减略降（门控一刀切的代价）。
-2. **改维度**：把关联回忆实验的 `D` 从 64 改成 128，重跑。预期：曲线下降的拐点右移到 $n \approx 128$ 附近，对应"容量随维度增长"。
-3. **分块形式的 DeltaNet**：尝试写一个分块 DeltaNet（提示：块内先用递推求出每个位置的修正量，再用矩阵乘更新状态），和递推形式对比数值，误差应在 1e-10 以下（float64）。读 Songlin Yang 的 Part II 对照 WY 表示。
-4. **算状态大小**：假设一个 GDN 层 16 个头、$d_k = d_v = 128$，BF16。算每个请求每层的状态字节数，再和同层若用 8 个 KV 头、head_dim 128 的全注意力在 128K 上下文时的 KV 字节数对比。预期：状态约 0.5 MB，KV 约 512 MB（每层），差三个数量级。
+在临时目录里运行（脚本把图写到 `./out/`）。
+
+**练习 1：加门控。** `python 13_linear_attention.py --alpha 0.9`，看覆盖写实验多出的一行。**预期：**（本机实测，±0.001）Gated DeltaNet（α=0.9）读出与新值余弦 0.522、与旧值余弦 0.008；对照不加门控的 DeltaNet 0.815 / 0.106。
+
+<details markdown="1"><summary>参考解答</summary>
+
+```text
+  DeltaNet    读出与新值余弦=0.815，与旧值余弦=0.106
+  Gated DeltaNet（α=0.9） 读出与新值余弦=0.522，与旧值余弦=0.008
+```
+
+旧值几乎被清干净（0.106 → 0.008），但新值也从 0.815 掉到 0.522：64 次写入里，早写的新值被后面的写入衰减了 $0.9^{\text{后续步数}}$ 倍（最早写的新值要乘 $0.9^{31}\approx 0.04$）。这就是常数门控"一刀切"的代价；真实 GDN 的 $\alpha_t$ 由输入算出，模型只在需要清空时让它接近 0。
+</details>
+
+**练习 2：改维度。** `python 13_linear_attention.py --dim 128`。**预期：**（实测）线性注意力在 $n=64$ 时 0.819、$n=128$ 时 0.710——正好等于 $d=64$ 时 $n=32$（0.821）和 $n=64$（0.710）的值；DeltaNet（β=1）$n=128$ 时 0.676（$d=64$、$n=64$ 时 0.671）。即曲线整体右移一倍：容量随维度线性增长。
+
+<details markdown="1"><summary>参考解答</summary>
+
+实测表（$d=128$）节选：
+
+```text
+  n 对 | softmax 注意力 | 线性注意力 | DeltaNet（β=1） | DeltaNet（β=1，过 3 遍）
+32 | 1.000 | 0.897 | 0.928 | 0.998
+64 | 1.000 | 0.819 | 0.841 | 0.976
+  128 | 1.000 | 0.710 | 0.676 | 0.824
+  256 | 1.000 | 0.577 | 0.446 | 0.492
+```
+
+随机单位向量的串扰项方差约为 $(n-1)/d$，所以余弦只依赖 $n/d$：把 $d$ 和 $n$ 同时翻倍，数字几乎不变。这给了一个粗略的工程直觉：GDN 每头 $d_k=128$ 的状态，在不训练、随机 key 的条件下，能较好区分的关联数是几十条量级，比 128K 上下文少几个数量级——这就是混合架构要保留全注意力层的原因。
+</details>
+
+**练习 3：分块大小与串行步数。** 运行 [solutions/13_ex3.py](https://github.com/Folobe26/yifanswe.github.io/blob/master/llm-fundamentals/code/solutions/13_ex3.py)（float32，$T=1024$、$d=64$），比较 $C=1,16,64,256$。**预期：**所有 $C$ 的 max|chunk−rec| 都在 $10^{-5}$ 量级（实测 7.63e-06、1.05e-05、1.17e-05、2.15e-05），串行步数 1024/64/16/4；CPU 耗时随 $C$ 变大而下降（实测约 36、6、2–3、2 ms，具体毫秒数随机器负载波动）。
+
+<details markdown="1"><summary>参考解答</summary>
+
+```text
+递推（逐 token）: 10 ms
+C=   1: 串行步数  1024, max|chunk-rec| = 7.63e-06, 36 ms
+C=  16: 串行步数    64, max|chunk-rec| = 1.05e-05, 6 ms
+C=  64: 串行步数    16, max|chunk-rec| = 1.17e-05, 3 ms
+C= 256: 串行步数     4, max|chunk-rec| = 2.15e-05, 2 ms
+```
+
+误差随 $C$ 略增：块越大，三角求逆和块内矩阵乘的累加越长，float32 舍入越多，但都远小于输出量级。$C=1$ 退化为"每块一个 token"，反而比纯递推慢（每步多了建 $A$、求逆的开销）。GPU 上 $C$ 还受 SRAM 容量限制（$[C,C]$ 和 $[C,d]$ 的块要放进共享内存），且块内 $O(C^2 d)$ 计算随 $C$ 增长，所以不是越大越好；Part II 提到 $C$ 取 16 的倍数才能用上张量核。
+</details>
+
+**练习 4：算状态大小。** 一个 GDN 层 16 个头、$d_k = d_v = 128$、BF16；同层若是 8 个 KV 头、$d_h=128$ 的全注意力，128K 上下文。**预期：**状态 $16\times128\times128\times2 = 524{,}288$ 字节 = 0.5 MiB；KV $131072\times2\times8\times128\times2 = 536{,}870{,}912$ 字节 = 512 MiB；比值 1024。
+
+<details markdown="1"><summary>参考解答</summary>
+
+KV 按通用公式（[第 4 篇](04-inference-kv-cache.md)）：每 token 每层 $2\times H_{kv}\times d_h\times b = 2\times8\times128\times2 = 4096$ 字节，乘 131072 个 token = 512 MiB。状态与长度无关，16 个头各一个 $128\times128$ 矩阵 = 0.5 MiB（短卷积状态另计，几 KB 量级）。比值 $= 512/0.5 = 1024$，即 $T\cdot 2H_{kv}/(H\cdot d_k) = 131072\times16/(16\times128)$。
+</details>
+
+## 自检：你现在应该能
+
+- 写出线性注意力的递推 $S_t = S_{t-1} + v_t k_t^\top$、$o_t = S_t q_t$，并标出每个量在列向量和行向量两种约定下的形状；
+- 从"对 $\tfrac12\lVert Sk_t-v_t\rVert^2$ 做一步梯度下降"推出 delta 规则，并说出 $\beta=1$ 时读出为什么正好是新 value；
+- 写出 DeltaNet 分块形式里 $A$、$W$、$U$、$U'$、$O$、$S_{\text{next}}$ 的公式和形状，并解释为什么 $(I+A)$ 只需前代求逆；
+- 用关联回忆实验的数字说明"固定状态容量 ≈ 维度"，以及门控、delta 规则各自修了什么；
+- 说清 vLLM 怎么给 GDN 状态做前缀缓存（块边界快照），以及投机解码验证失败时递推状态为什么要回滚。
 
 ## 延伸阅读
 
-- Songlin Yang，[DeltaNet Explained Part I](https://sustcsonglin.github.io/blog/2024/deltanet-1/)、[Part II](https://sustcsonglin.github.io/blog/2024/deltanet-2/)（本篇的讲解顺序来源）
+- Songlin Yang，[DeltaNet Explained Part I](https://sustcsonglin.github.io/blog/2024/deltanet-1/)、[Part II](https://sustcsonglin.github.io/blog/2024/deltanet-2/)（本篇的讲解顺序和分块推导来源）
+- Yang et al., Parallelizing Linear Transformers with the Delta Rule over Sequence Length：[arXiv 2406.06484](https://arxiv.org/abs/2406.06484)
 - Gated DeltaNet：[arXiv 2412.06464](https://arxiv.org/abs/2412.06464)
 - Kimi Linear（KDA）：[arXiv 2510.26692](https://arxiv.org/abs/2510.26692)
 - Qwen3.8-Flash-Next 架构报告：[arXiv 2608.30320](https://arxiv.org/abs/2608.30320)

@@ -1,6 +1,6 @@
 (function(){
 var root=document.getElementById('mem-calc'); if(!root) return;
-var fields=[['N','参数量（十亿）',8.03],['L','层数 L',32],['h','隐藏维度 h',4096],['a','注意力头数 a',32],['s','序列长度 s',4096],['b','微批大小 b',1]];
+var fields=[['N','参数量（十亿）',8.03],['L','层数 L',32],['h','模型宽度 D',4096],['a','注意力头数 H',32],['s','序列长度 T',4096],['b','微批大小 B',1]];
 var html='<div style="display:grid;grid-template-columns:repeat(auto-fill,minmax(150px,1fr));gap:6px">';
 fields.forEach(function(f){html+='<label style="font-size:13px">'+f[1]+'<br><input data-k="'+f[0]+'" type="number" value="'+f[2]+'" style="width:110px;max-width:100%"></label>';});
 html+='<label style="font-size:13px">优化器<br><select data-k="opt" style="max-width:100%"><option value="8">AdamW（m,v FP32）</option><option value="4">Muon / SGD 动量（1 份 FP32）</option></select></label>';

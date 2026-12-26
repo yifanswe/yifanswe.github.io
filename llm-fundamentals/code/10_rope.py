@@ -1,7 +1,7 @@
 """10_rope.py — RoPE 实现、相对位置性质验证、频率谱与 YaRN / Llama-3.1 缩放曲线。
 
 运行：python 10_rope.py     （Apple Silicon 上约数秒；优先 mps，回退 cpu）
-输出：终端数字 + llm-fundamentals/assets/10-rope-frequencies.png、10-rope-scaling.png
+输出：终端数字 + ./out/10-rope-frequencies.png、./out/10-rope-scaling.png（写到当前目录下的 out/）
 """
 import math
 from pathlib import Path
@@ -13,7 +13,8 @@ import torch
 
 torch.manual_seed(0)
 DEV = "mps" if torch.backends.mps.is_available() else "cpu"
-ASSETS = Path(__file__).resolve().parents[1] / "assets"
+ASSETS = Path.cwd() / "out"
+ASSETS.mkdir(exist_ok=True)
 
 
 # ---------- 1. 没有位置信息时，注意力对输入顺序是“置换等变”的 ----------
@@ -70,6 +71,32 @@ def relative_property_demo():
     rot = torch.polar(torch.ones_like(inv), 12345 * inv)
     ref = torch.view_as_real(zq * rot).flatten()
     print(f"[RoPE] 与复数乘法实现的差 max = {(ref - qm).abs().max():.2e}")
+
+
+def complex_view_demo():
+    """复数视角：e^{i·mθ} 乘一个二维向量 (x1 + i·x2) = 把它旋转 mθ。三种写法逐行对照。"""
+    T, d = 16, 128
+    x = torch.randn(T, d, dtype=torch.float64)                    # x: [T, d_h]
+    pos = torch.arange(T)
+    inv = rope_freqs(d)                                            # [d_h/2]
+    # (a) 实数写法：上面的 apply_rope，相邻两维配对
+    a = apply_rope(x, pos, inv)
+    # (b) 复数写法（Meta Llama 参考实现 precompute_freqs_cis / apply_rotary_emb 的形式）
+    freqs_cis = torch.polar(torch.ones(T, d // 2, dtype=torch.float64),
+                            pos[:, None].double() * inv[None])     # [T, d_h/2] complex，模长 1，辐角 m·θ_i
+    xc = torch.view_as_complex(x.reshape(T, d // 2, 2))            # [T, d_h/2] complex：x[2i] + i·x[2i+1]
+    b = torch.view_as_real(xc * freqs_cis).reshape(T, d)           # 逐元素复数乘 = 每对旋转
+    # (c) Hugging Face rotate_half 写法：前半/后半配对。把相邻配对的维度重排成 [偶数维..., 奇数维...] 后应得到同样结果
+    perm = torch.cat([torch.arange(0, d, 2), torch.arange(1, d, 2)])
+    xh = x[:, perm]
+    ang = pos[:, None].double() * inv[None]
+    cos, sin = torch.cat([ang.cos()] * 2, -1), torch.cat([ang.sin()] * 2, -1)   # [T, d_h]
+    rotate_half = torch.cat([-xh[:, d // 2:], xh[:, :d // 2]], -1)
+    c = xh * cos + rotate_half * sin
+    print(f"[复数] 实数写法 vs freqs_cis 复数写法 max|diff| = {(a - b).abs().max():.2e}")
+    print(f"[复数] 实数写法(重排后) vs HF rotate_half 写法 max|diff| = {(a[:, perm] - c).abs().max():.2e}")
+    z = torch.tensor(complex(1.0, 0.0)) * torch.polar(torch.tensor(1.0), torch.tensor(math.pi / 2))
+    print(f"[复数] (1,0) 乘 e^(i·π/2) = ({z.real:.3f}, {z.imag:.3f})  —— 逆时针转 90°")
 
 
 def mps_batch_check():
@@ -185,6 +212,7 @@ if __name__ == "__main__":
     print("device:", DEV)
     permutation_demo()
     relative_property_demo()
+    complex_view_demo()
     mps_batch_check()
     spectrum()
     extrapolation_demo()

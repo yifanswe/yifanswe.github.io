@@ -1,8 +1,12 @@
 """00 总览配套：用真实 config.json 数字算形状、参数量、KV 大小，并跑一个极小模型的 prefill + decode 循环。
-运行：python 00_model_shapes.py
+运行：python 00_model_shapes.py            （正常：prefill + 用 KV 缓存 decode）
+      python 00_model_shapes.py --no-cache （练习 3：decode 每步把整段重新 forward）
+不写任何文件。
 """
-import time
+import sys
 import torch
+
+NO_CACHE = "--no-cache" in sys.argv
 
 # 来自 HuggingFace 官方 config.json（NousResearch/Meta-Llama-3.1-8B 镜像与 Qwen/Qwen3-8B）
 CONFIGS = {
@@ -26,7 +30,20 @@ def count_params(c):
     return per_layer, L * per_layer + emb + head + d
 
 
-# ---- 主例：Qwen4-35B-A3B（Qwen/Qwen4-35B-A3B 的 config.json text_config）----
+# ---- 主线：稠密模型 Qwen3-8B 每一步的张量形状（行向量写法 y = xW，W: [in, out]）----
+c = CONFIGS["Qwen3-8B"]
+D, Hq, Hkv, dh, ff, Vv = c["hidden"], c["heads"], c["kv_heads"], c["head_dim"], c["inter"], c["vocab"]
+print("== Qwen3-8B 数据流（B=1；prefill T=1024，decode T=1）")
+for T in (1024, 1):
+    tag = "prefill" if T > 1 else "decode "
+    print(f"  [{tag}] ids [1,{T}] -> 嵌入查表 W_emb[{Vv},{D}] -> x [1,{T},{D}]")
+    print(f"  [{tag}] 注意力 ×{c['layers']}: q=x@W_q[{D},{Hq*dh}] -> [1,{Hq},{T},{dh}]；"
+          f"k,v=x@W_k/W_v[{D},{Hkv*dh}] -> [1,{Hkv},{T},{dh}]；o=…@W_o[{Hq*dh},{D}] -> [1,{T},{D}]")
+    print(f"  [{tag}] MLP ×{c['layers']}: gate/up [{D},{ff}] -> [1,{T},{ff}]，down [{ff},{D}] -> [1,{T},{D}]")
+    print(f"  [{tag}] 输出头: 最后位置 [1,{D}] @ W_lm[{D},{Vv}] -> logits [1,{Vv}]")
+print()
+
+# ---- 后半程预告：Qwen4-35B-A3B（Qwen/Qwen4-35B-A3B 的 config.json text_config）----
 q4 = dict(layers=40, full_attn_every=4, hidden=2048, q_heads=16, kv_heads=2, head_dim=256,
           gdn_v_heads=32, gdn_qk_heads=16, gdn_head_dim=128, experts=256, active=8, shared=1,
           moe_inter=512, vocab=248320)
@@ -34,7 +51,7 @@ n_full = q4["layers"] // q4["full_attn_every"]          # 10 层 QSA（全注意
 n_gdn = q4["layers"] - n_full                            # 30 层 Gated DeltaNet
 kv_tok_layer = 2 * q4["kv_heads"] * q4["head_dim"] * 2   # K+V，bf16
 state_seq = n_gdn * q4["gdn_v_heads"] * q4["gdn_head_dim"] * q4["gdn_head_dim"] * 4  # fp32 [k_dim, v_dim] 每个 V 头
-print("== Qwen4-35B-A3B（主例）")
+print("== Qwen4-35B-A3B（后半程预告）")
 print(f"  {n_gdn} 层 GDN + {n_full} 层 QSA；QSA 每 token 每层 KV {kv_tok_layer} B，全模型 {kv_tok_layer*n_full} B/token")
 for T in (32768, 262144, 1048576):
     print(f"  {T:>7} token：QSA KV(bf16) {kv_tok_layer*n_full*T/2**30:6.2f} GiB，GDN 状态固定 {state_seq/2**20:.0f} MiB")
@@ -97,6 +114,12 @@ for step in range(5):
     probs = torch.softmax(logits / 0.8, dim=-1)       # 温度 0.8
     nxt = torch.multinomial(probs, 1)               # [1, 1]
     out.append(nxt.item())
+    if NO_CACHE:
+        seq = torch.cat([prompt, torch.tensor([out], device=dev)], dim=1)   # [1, 12+k]
+        cache = [None] * L                                                   # 丢掉缓存，整段重算
+        logits = forward(seq, cache)
+        print(f"  无缓存 decode 第 {step+1} 步：q 长度 {seq.shape[1]}，注意力打分矩阵 {seq.shape[1]}x{seq.shape[1]}")
+        continue
     logits = forward(nxt, cache, verbose=(step == 0))
     if step == 0: print("  ↑ decode 第 1 步（每次只喂 1 个 token）")
 print("生成的 token id：", out, "；最终 KV 长度", cache[0][0].shape[2])

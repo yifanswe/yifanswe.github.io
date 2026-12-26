@@ -51,6 +51,17 @@ def part_a():
     for name, m, a in (("dW", dW, Wa.grad), ("db", db, ba.grad), ("dx", dx, xa.grad)):
         print(f"  {name}: shape={tuple(m.shape)}  max|手写-autograd| = {(m - a).abs().max().item():.2e}")
 
+    # softmax 单独的反向：P = softmax(S)，已知 dP，求 dS = P ∘ (dP − rowsum(P ∘ dP))
+    S = torch.tensor([[1.0, 2.0, 3.0]], dtype=torch.float64, requires_grad=True)   # S: [1, 3]
+    dP = torch.tensor([[0.5, -1.0, 2.0]], dtype=torch.float64)                     # 上游梯度 dP: [1, 3]
+    P = S.softmax(-1)
+    P.backward(dP)
+    Pd = P.detach()
+    dS = Pd * (dP - (Pd * dP).sum(-1, keepdim=True))                                # [1, 3]
+    print(f"  softmax 反向: P={[round(v, 4) for v in Pd[0].tolist()]}  rowsum(P∘dP)={(Pd*dP).sum().item():.4f}")
+    print(f"    手写 dS={[round(v, 4) for v in dS[0].tolist()]}  autograd={[round(v, 4) for v in S.grad[0].tolist()]}"
+          f"  max|diff|={(dS - S.grad).abs().max().item():.1e}")
+
 
 # ---------------------------------------------------------------- 小 GPT（自包含）
 class Block(nn.Module):
@@ -182,6 +193,9 @@ def part_c():
     g = torch.tensor([1e-8, 1e-7, 3e-5])
     print("  小梯度 FP16 直接转换:", g.half().float().tolist())
     print("  乘 65536 后转 FP16 再除回:", (g * 65536).half().float().div(65536).tolist())
+    # FP16 最小正规数 6.1e-5 以下还有次正规数（subnormal），精度逐渐变差，最小约 5.96e-8，再小就是 0
+    sub = torch.tensor([6.1e-5, 1e-6, 1e-7, 5.96e-8, 2.9e-8])
+    print("  FP16 次正规数区间:", [f"{v:.3g}->{w:.3g}" for v, w in zip(sub.tolist(), sub.half().float().tolist())])
 
 
 # ---------------------------------------------------------------- (d)

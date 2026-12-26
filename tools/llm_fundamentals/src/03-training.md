@@ -4,17 +4,20 @@ desc: 从一个 token 的交叉熵出发，走完反向传播、显存账本、A
 date: 2026/12/26
 ---
 
-**这一篇解决什么问题**：[上一篇](02-gpt-from-scratch.md)搭好了 GPT 的前向计算，但参数是随机的。这一篇讲参数怎样被训练出来，以及训练一个大模型时显存、精度和算力分别花在哪里。
+## 这一篇解决什么问题
+
+[上一篇](02-gpt-from-scratch.md)搭好了 GPT 的前向计算，但参数是随机的。这一篇讲参数怎样被训练出来，以及训练一个大模型时显存、精度和算力分别花在哪里。
 
 **读完能做什么**：
 - 手写一个线性层 + 交叉熵的反向传播，并与 PyTorch 自动求导（autograd）逐元素对上；
 - 给定模型和 batch，估出训练需要多少显存，说清每一部分的来源；
 - 看懂 DeepSeek-V4、Qwen3.8-Flash-Next、Kimi K2 报告里"优化器"和"FP8 训练"章节在做什么；
-- 用 $6ND$ 估算一次预训练的 FLOPs 和 GPU 小时。
+- 用 $6ND$ 估算一次预训练的 FLOPs 和 GPU 小时；
+- 说清预训练的学习率/批大小怎么随规模定（μP、DeepSeek LLM 的超参 scaling、WSD），以及数据流水线（过滤、去重、配比、打包、可恢复的 dataloader）做了什么。
 
-**预计用时**：约 12 小时（阅读 5 小时 + 跑代码和做练习 7 小时）。参数、损失、梯度下降的最基本概念见 [机器学习最小必要基础](01a-ml-basics.md)，本篇默认你读过它。
+**预计用时：** 全篇约 13 小时（阅读 6 + 动手 7）；两周核心路线只读其中一部分，见 [00 篇路线图](00-overview.md)。参数、损失、梯度下降的最基本概念见 [机器学习最小必要基础](01a-ml-basics.md)，本篇默认你读过它。
 
-完整代码：[03_training.py](https://github.com/Folobe26/yifanswe.github.io/blob/master/llm-fundamentals/code/03_training.py)（Apple Silicon 上约 15–20 秒跑完）。下文所有数字都来自这份代码在 M 系列 Mac（MPS）上的真实输出。
+完整代码：[03_training.py](https://github.com/Folobe26/yifanswe.github.io/blob/master/llm-fundamentals/code/03_training.py)（M 系列 Mac 上约 10 秒跑完，本机最近一次 8.6 s）。下文数字都来自这份代码在本机的真实输出：(b) 显存部分跑在 MPS 上；(a) 反向对比用 float64、(c) 浮点演示、(d) 优化器对比跑在 CPU 上（代码里显式没有 `.to(DEV)`）。练习的参考解答在 `code/solutions/03_ex*.py`。
 
 讲法顺序参考了 Karpathy 的 [micrograd](https://github.com/karpathy/micrograd)（先标量计算图、再反向遍历）和 Hugging Face 的 [Ultra-Scale Playbook](https://huggingface.co/spaces/nanotron/ultrascale-playbook)（先算显存账本，再讲重计算、梯度累积和混合精度）。
 
@@ -82,8 +85,8 @@ $$\log Z = m + \log\sum_j e^{z_j - m},\qquad m=\max_j z_j$$
 
 累加是因为一个张量可能被多处使用（例如残差连接里的 $x$ 同时进了子层和加法），每条路径的贡献要相加。
 
-<figure>
-<svg viewBox="0 0 640 170" style="width:100%;height:auto" font-size="13">
+<figure style="overflow-x:auto">
+<svg viewBox="0 0 640 170" style="width:100%;min-width:520px;height:auto" font-size="13">
 <defs><marker id="a3" markerWidth="8" markerHeight="8" refX="7" refY="4" orient="auto"><path d="M0,0 L8,4 L0,8z" fill="#333"/></marker>
 <marker id="a3r" markerWidth="8" markerHeight="8" refX="7" refY="4" orient="auto"><path d="M0,0 L8,4 L0,8z" fill="#c53030"/></marker></defs>
 <g fill="none" stroke="#333">
@@ -108,7 +111,7 @@ $$\log Z = m + \log\sum_j e^{z_j - m},\qquad m=\max_j z_j$$
 
 $$\frac{\partial \mathcal{L}}{\partial z} = \frac{1}{B}\left(p - \text{onehot}(y)\right) \quad [B, V]$$
 
-这个结果很干净：预测概率减去正确答案，再除以 batch 大小（因为损失取了平均）。
+这个结果很干净：预测概率减去正确答案，再除以批大小（因为损失取了平均）。
 
 第二步，经过矩阵乘法 $z=xW$。记 $G=\partial\mathcal{L}/\partial z$：
 
@@ -138,7 +141,36 @@ dx: shape=(4, 8)  max|手写-autograd| = 3.47e-18
 
 **一个推论**：一个矩阵乘法 $[B,D]\times[D,V]$ 的前向要 $2BDV$ 次浮点运算（乘和加各算一次），反向要算 $dW$ 和 $dx$ 两个同样大小的矩阵乘，共 $4BDV$。所以**反向约为前向的 2 倍**，一步训练约为前向的 3 倍。第 9 节的 $6ND$ 就从这里来。
 
-### 3.3 autograd 存了什么
+### 3.3 softmax 的反向 {#softmax-backward}
+
+3.2 节把 softmax 和交叉熵合在一起求导，结果是 $p-\text{onehot}(y)$。注意力里的 softmax 后面接的不是交叉熵，而是和 $V$ 的矩阵乘（第 02 篇 $O = PV$），所以要单独知道"softmax 本身"的反向。[FlashAttention 的反向](06-flashattention.md)直接用这里的结果。
+
+前向：一行分数 $s\in\mathbb{R}^n$，$P = \text{softmax}(s)$，$P_i = e^{s_i}/\sum_k e^{s_k}$。反向时已知上游梯度 $dP = \partial\mathcal{L}/\partial P$（同形 $[n]$），求 $dS = \partial\mathcal{L}/\partial s$。
+
+softmax 的局部导数（雅可比矩阵，$[n,n]$）：
+
+$$\frac{\partial P_i}{\partial s_j} = P_i(\delta_{ij} - P_j)$$
+
+$\delta_{ij}$ 在 $i=j$ 时为 1，否则为 0。链式法则对 $i$ 求和：
+
+$$dS_j = \sum_i dP_i\,P_i(\delta_{ij}-P_j) = P_j\Big(dP_j - \sum_i P_i\,dP_i\Big)$$
+
+写成按行的张量形式（$P, dP, dS$ 都是 $[T, T]$，每行独立）：
+
+$$dS = P \circ \big(dP - \text{rowsum}(P \circ dP)\big)$$
+
+$\circ$ 是逐元素乘，$\text{rowsum}$ 对每行求和得到 $[T,1]$，再广播回 $[T,T]$。要点：反向不需要物化 $[n,n]$ 的雅可比矩阵，只要前向的输出 $P$ 和每行一个标量。
+
+数值核对（代码 (a) 末尾，float64）：$s=[1,2,3]$，$dP=[0.5,-1,2]$。
+
+```
+  softmax 反向: P=[0.09, 0.2447, 0.6652]  rowsum(P∘dP)=1.1308
+    手写 dS=[-0.0568, -0.5215, 0.5782]  autograd=[-0.0568, -0.5215, 0.5782]  max|diff|=0.0e+00
+```
+
+手算第一项：$\text{rowsum} = 0.09\times0.5 + 0.2447\times(-1) + 0.6652\times2 = 1.1308$；$dS_1 = 0.09\times(0.5-1.1308) = -0.0568$。$dS$ 三项之和为 0（$-0.0568-0.5215+0.5782\approx0$），因为给所有分数加同一个常数不改变 softmax 输出，梯度在"全 1 方向"上必为 0。
+
+### 3.4 autograd 存了什么
 
 看 $dW = x^\top G$：反向时要用到前向的输入 $x$。所以 autograd 在前向时把这类张量（激活值，activations）留在显存里，等反向用完再释放。每个运算存什么由它的导数公式决定：矩阵乘法存输入，softmax 存输出，GELU 存输入。
 
@@ -151,7 +183,7 @@ dx: shape=(4, 8)  max|手写-autograd| = 3.47e-18
 1. 权重（weights）
 2. 梯度（gradients），和权重一一对应
 3. 优化器状态（optimizer states），例如 Adam 每个参数存两个数
-4. 激活值，和 batch 大小、序列长度成正比
+4. 激活值，和批大小、序列长度成正比
 
 ### 4.1 每参数字节数
 
@@ -181,13 +213,34 @@ DeepSeek-V4-Flash 的 284B 总参数来自其技术报告。这是朴素账本�
 
 ### 4.2 激活值
 
-Korthikanti et al. 2022（arXiv 2205.05198，第 4.1 节式 (1)，Playbook 也引用此式）给出 GPT-3 式稠密 Transformer（LayerNorm、4 倍宽 GELU MLP、带 dropout）每层要保存的激活字节数。前提：激活用 16 位存储（2 字节/元素），dropout 掩码 1 字节/元素，不做张量并行和重计算：
+Korthikanti et al. 2022（[arXiv 2205.05198](https://arxiv.org/abs/2205.05198)，第 4.1 节式 (1)，Playbook 也引用此式）逐个张量数出了 GPT-3 式稠密 Transformer（LayerNorm、4 倍宽 GELU MLP、带 dropout）每层要为反向保存的激活。前提：激活 16 位存储（2 字节/元素），dropout 掩码 1 字节/元素，不做张量并行和重计算。换成本系列符号（T 序列长度、B 微批大小、D 模型宽度、H 注意力头数）：
 
-$$\text{每层激活字节} \approx s\,b\,h\left(34 + \frac{5\,a\,s}{h}\right)$$
+$$\text{每层激活字节} \approx T\,B\,D\left(34 + \frac{5\,H\,T}{D}\right) = 34\,TBD + 5\,H\,T^2 B$$
 
-$s$ 序列长度，$b$ 微批大小，$h$ 隐藏维度（即第 02 篇的 $d$；注意这里沿用论文记号，不是第 02 篇的 FFN 中间维度 $h$），$a$ 注意力头数。$34sbh$ 来自线性层输入、LayerNorm 输入、GELU 输入和 dropout 掩码等，与 $s$ 成正比；$5as^2b$ 来自注意力分数矩阵 $[b,a,s,s]$ 的 softmax 输出（2 字节）、dropout 掩码（1 字节）和 dropout 输出（2 字节），与 $s^2$ 成正比。用 [FlashAttention](06-flashattention.md) 时不存注意力矩阵（反向时重算），第二项消失。
+此处论文原文写作 $sbh(34 + 5as/h)$，$s,b,h,a$ 分别对应 $T,B,D,H$。常数 34 和 5 的逐项来源（单位：$TBD$ 字节或 $HT^2B$ 字节，数字 = 每元素字节 × 张量相对大小）：
 
-粗估 Llama-3.1-8B（$L=32, h=4096$），$s=4096, b=1$，带 FlashAttention：$34\times4096\times4096\times32 \approx 1.8\times10^{10}$ 字节 ≈ 18 GB（17 GiB）。$s$ 加到 32K，激活变成约 146 GB（136 GiB），比静态部分还大。Llama 用 SwiGLU（中间维度 3.5h）、RMSNorm、无 dropout，常数 34 不完全适用，这里只看量级。**长序列训练时激活是主要矛盾。**
+| 子层 | 保存的张量 | 字节 |
+|---|---|---|
+| 注意力 | QKV 投影的共同输入 `[B,T,D]` | 2 |
+| | $QK^\top$ 需要的 Q 和 K | 4 |
+| | $PV$ 需要的 V | 2 |
+| | 输出投影的输入 | 2 |
+| | 输出投影后的 dropout 掩码 | 1 |
+| | **注意力小计（与 T 线性）** | **11** |
+| MLP | 第一个线性层输入 `[B,T,D]` | 2 |
+| | GELU 的输入 `[B,T,4D]` | 8 |
+| | 第二个线性层的输入 `[B,T,4D]` | 8 |
+| | dropout 掩码 | 1 |
+| | **MLP 小计** | **19** |
+| LayerNorm | 两个 LayerNorm 的输入，各 2 | 4 |
+| **合计** | | **34 TBD** |
+| 注意力矩阵 `[B,H,T,T]` | softmax 输出 2 + dropout 掩码 1 + dropout 输出 2 | **5 HT²B** |
+
+用 [FlashAttention](06-flashattention.md) 时不存 `[B,H,T,T]` 的注意力矩阵（反向时按块重算，只多存每行一个 logsumexp），第二项消失。
+
+2026 年的模型没有 dropout，用 SwiGLU 和 RMSNorm，常数会变。按同样方法给 Llama-3.1-8B 式的层粗数一遍（这是本文的估算，不是论文数字；FFN 中间维度 ff = 3.5D，GQA 的 K、V 各只有 D/4 宽）：注意力约 2（norm 输入）+ 2（QKV 输入）+ 2（Q）+ 1（K、V）+ 2（注意力输出，兼作输出投影输入）= 9；MLP 约 2（norm 输入）+ 2（gate/up 共同输入）+ 7（gate 输出）+ 7（up 输出）+ 7（down 的输入）= 25；合计约 34 TBD，碰巧和论文常数接近。下面就用 34 估量级。
+
+粗估 Llama-3.1-8B（$L=32, D=4096$），$T=4096, B=1$，带 FlashAttention：$34\times4096\times4096\times32 \approx 1.8\times10^{10}$ 字节 ≈ 18 GB（17 GiB）。$T$ 加到 32K，激活变成约 146 GB（136 GiB），比静态部分还大。**长序列训练时激活是主要矛盾。**
 
 ### 4.3 实测：小 GPT 的显存
 
@@ -210,6 +263,8 @@ $s$ 序列长度，$b$ 微批大小，$h$ 隐藏维度（即第 02 篇的 $d$；
 
 <div class="viz" id="mem-calc"></div>
 <script src="/llm-fundamentals/assets/03-mem-calc.js"></script>
+
+试一试：保持默认的 Llama-3.1-8B（T=4096，B=1），把激活策略从"FlashAttention"切到"全存"，先用 $5HT^2B\times L$ 预测激活会从约 18 GB 涨到约 104 GB，再看图核对。
 
 ### 4.4 激活重计算
 
@@ -244,7 +299,7 @@ opt.step(); opt.zero_grad()
 
 随机梯度下降（Stochastic Gradient Descent，SGD）：$\theta \leftarrow \theta - \eta g$，$\eta$ 是学习率。"随机"是因为每步只用一个 batch 估计梯度。
 
-加动量（momentum）：维护梯度的指数滑动平均 $m \leftarrow \beta m + g$，用 $m$ 代替 $g$ 更新。它把多步的梯度平均起来，减少噪声。每参数多存 1 个数。
+加动量（momentum）：维护一个动量缓冲 $m \leftarrow \beta m + g$（PyTorch `SGD(momentum=β)` 的写法），用 $m$ 代替 $g$ 更新。这是**动量累积**，不是严格的指数滑动平均（EMA）：$g$ 前面没有 $(1-\beta)$，稳态下 $m$ 约为梯度的 $1/(1-\beta)$ 倍（β=0.9 时 10 倍），等效学习率也跟着放大。它把多步的梯度叠在一起，方向一致的分量被加强、来回抖动的分量相互抵消。每参数多存 1 个数。下面 Adam 的 $m$ 才是带 $(1-\beta_1)$ 的 EMA，幅度与梯度同量级。
 
 ### 5.2 Adam 与 AdamW
 
@@ -272,11 +327,12 @@ SVD 在 GPU 上很慢，所以用 Newton-Schulz 迭代近似：先把 $X$ 归一
 def newton_schulz(G, steps=5):          # G: [d_out, d_in]
     a, b, c = 3.4445, -4.7750, 2.0315   # Keller Jordan 的系数
     X = G / (G.norm() + 1e-7)
-    if X.shape[0] > X.shape[1]: X = X.T # 让 X@X.T 更小
+    tr = X.shape[0] > X.shape[1]
+    if tr: X = X.T                      # 让 X@X.T 是较小的 [r, r]
     for _ in range(steps):
         A = X @ X.T                     # [r, r]
         X = a * X + (b * A + c * A @ A) @ X
-    return X                            # 奇异值≈1，奇异向量不变
+    return X.T if tr else X             # 转回 [d_out, d_in]；奇异值≈1，奇异向量不变
 ```
 
 实测：一个奇异值从 0.0004 到 0.457 分布的矩阵，5 步后变成 0.19–1.20。这组系数是故意调的：不追求精确到 1，而是追求少数几步就把小奇异值拉起来。
@@ -300,9 +356,9 @@ Muon(隐藏层)+AdamW        3.439    2.372    1.099    0.224    0.012    0.001
 
 <div class="callout prod"><strong>生产中怎么做（优化器）：</strong>
 <ul>
-<li><strong>Kimi K2</strong>（arXiv 2507.20534）：用 Muon，加权重衰减和"一致的更新 RMS 缩放"；扩大规模时发现 Muon 更容易出现注意力 logits 爆炸（9B 激活/53B 总参的试验模型里最大 logit 很快超过 1000），于是提出 QK-Clip：每步更新后，若某个头的最大注意力 logit 超过阈值 τ，就按比例缩小该头的 query/key 投影权重。整体称为 MuonClip。</li>
+<li><strong>Kimi K2</strong>（arXiv 2507.20534）：用 Muon，加权重衰减和"一致的更新 RMS 缩放"；扩大规模时发现 Muon 更容易出现注意力 logits 爆炸（9B 激活/53B 总参的试验模型里最大 logit 很快超过 1000），于是提出 QK-Clip：每步更新后，若某个头的最大注意力 logit 超过阈值 $t_{\max}$（Kimi K2 论文记作 τ，本系列 τ 只表示采样温度），就按比例缩小该头的 query/key 投影权重。整体称为 MuonClip。</li>
 <li><strong>DeepSeek-V4</strong>（arXiv 2606.19348）：大部分模块用 Muon；嵌入层、预测头、mHC 模块的静态偏置与门控因子、所有 RMSNorm 权重用 AdamW。动量 0.95、权重衰减 0.1，并把每个更新矩阵的 RMS 缩放到 0.18 以复用 AdamW 的学习率。Newton-Schulz 做 10 步、分两段系数（前 8 步快速收敛，后 2 步把奇异值稳定在 1），并观察到 NS 用 BF16 矩阵乘也稳定。因为可以直接对 query 和 KV 做 RMSNorm，没有用 QK-Clip。Muon 需要完整梯度矩阵，与 ZeRO 按元素切分冲突，报告为此设计了混合 ZeRO 策略：稠密参数用背包算法把整块矩阵分配给各 rank，MoE 专家逐个独立优化（3.4.1 节）。</li>
-<li><strong>Qwen3.8-Flash-Next</strong>（arXiv 2608.30320）：Muon 为主优化器（动量 0.95），NS 用 8 步、Polar Express 方法（Amsel et al. 2025）的逐步系数（每一步一组不同的 $a,b,c$）；Muon 只给真正作为线性映射的矩阵（注意力 q/k/v/o、Gated DeltaNet（GDN，一种线性注意力层，见第 13 篇）输入输出投影、专家 fc1/fc2 等）；嵌入、输出头、MoE 路由器仍用 AdamW（路由器用 Muon 会让训练早期不稳定）。Megatron 里融合存储的矩阵（如 qkv、SwiGLU 的 gate/up）要先拆开，对每个子矩阵分别做 NS，否则会混合不相关子块的奇异方向。</li>
+<li><strong>Qwen3.8-Flash-Next</strong>（arXiv 2608.30320）：Muon 为主优化器（动量 0.95），NS 用 8 步、Polar Express 方法（Amsel et al. 2025）的逐步系数（每一步一组不同的 $a,b,c$）；Muon 只给真正作为线性映射的矩阵（注意力 q/k/v/o、Gated DeltaNet（GDN，一种线性注意力层，见第 13 篇）输入输出投影、专家 fc1/fc2 等）；嵌入、输出头、MoE 路由器（router）仍用 AdamW（路由器用 Muon 会让训练早期不稳定）。Megatron 里融合存储的矩阵（如 qkv、SwiGLU 的 gate/up）要先拆开，对每个子矩阵分别做 NS，否则会混合不相关子块的奇异方向。</li>
 </ul>
 结论：2025–2026 年的头部开放模型训练，矩阵参数用 Muon、其余用 AdamW 已经是主流组合；工程难点在分布式切分下怎么拿到完整矩阵，以及注意力 logits 的稳定性。</div>
 
@@ -316,8 +372,8 @@ Muon(隐藏层)+AdamW        3.439    2.372    1.099    0.224    0.012    0.001
 - **余弦衰减（cosine decay）**：之后按余弦曲线降到峰值的 10% 或 0。缺点是总步数必须事先定好，曲线形状依赖它。
 - **WSD（Warmup-Stable-Decay）**：MiniCPM（arXiv 2404.06395）提出。预热后长时间保持峰值，最后一小段快速衰减。报告观察到 loss 在衰减阶段显著下降。好处是稳定段的任意 checkpoint 都可以接一段衰减得到一个可用模型，不需要预先定总 token 数，便于持续训练和做数据量的 scaling 实验。
 
-<figure>
-<svg viewBox="0 0 640 180" style="width:100%;height:auto" font-size="12">
+<figure style="overflow-x:auto">
+<svg viewBox="0 0 640 180" style="width:100%;min-width:520px;height:auto" font-size="12">
 <line x1="40" y1="150" x2="620" y2="150" stroke="#333"/><line x1="40" y1="150" x2="40" y2="15" stroke="#333"/>
 <text x="5" y="25">η峰值</text><text x="560" y="170">训练步数</text>
 <path d="M40,150 L80,30 C 250,30 400,120 620,140" fill="none" stroke="#3182ce" stroke-width="2"/>
@@ -338,6 +394,20 @@ total_norm = torch.nn.utils.clip_grad_norm_(model.parameters(), max_norm=1.0)
 
 它防止个别坏 batch 产生的超大梯度把参数一次推坏。`total_norm` 也是最该监控的指标之一：梯度范数突然飙升通常先于 loss 尖峰出现。
 
+### 6.3 超参数怎么随规模定：μP、批大小与学习率的 scaling、WSD
+
+大模型没法在目标规模上做网格搜索（一次训练就是几百万 GPU 小时），生产做法是**在小模型上调好，再用规则外推**。三种常用做法：
+
+- **μP（Maximal Update Parametrization，最大更新参数化）**：Yang et al.，[Tensor Programs V（arXiv 2203.03466）](https://arxiv.org/abs/2203.03466)。标准参数化下，模型变宽后最优学习率会漂移；μP 按宽度调整每类参数的初始化方差和学习率倍数（官方实现 [microsoft/mup](https://github.com/microsoft/mup) 里：隐藏层矩阵的 Adam 学习率为 `globalLR / (fan_in / base_fan_in)`，即随宽度反比缩小；输出层换成 `MuReadout`，把 logits 按宽度倍数缩小），使"小宽度上最优的超参"在大宽度上仍接近最优，论文称之为 μTransfer。论文摘要给的结果：从 4000 万参数的模型迁移超参，超过了已发表的 67 亿参数 GPT-3 的结果，调参总成本只占一次预训练的 7%。MiniCPM 的"模型风洞实验"同时用了宽度 scaling（μP）和深度 scaling 两套 Tensor Programs 方法。
+- **按算力拟合最优批大小和学习率**：DeepSeek LLM（[arXiv 2401.02954](https://arxiv.org/abs/2401.02954) 第 3.1 节）在 1e17–2e19 FLOPs 的小实验上做网格搜索，拟合出
+
+  $$\eta_{\text{opt}} = 0.3118\cdot C^{-0.1250},\qquad B_{\text{opt}} = 0.2920\cdot C^{0.3271}$$
+
+  $C$ 是训练算力（FLOPs，论文用 $C = MD$，$M$ 是每 token 的非嵌入 FLOPs，比 $6N$ 多算了注意力），$B_{\text{opt}}$ 以 token 计。算力越大，最优批越大、学习率越小。核对：67B 模型约 $C\approx 8.04\times10^{23}$（按 $6N$ 粗算，$6\times67\text{B}\times2\text{T}$），代入得 $\eta\approx3.2\times10^{-4}$、$B\approx1.9\times10^{7}$ token；论文表 2 的实际配置是学习率 3.2e-4、批大小 4608 条 × 4096 token = 1.89×10⁷ token，吻合。论文还观察到最优区间很宽：泛化误差离最优不超过 0.25% 的 (B, η) 组合占了一大片。
+- **学习率调度**：DeepSeek LLM 用多段阶梯（2000 步预热后，训到 80% token 时降到峰值的 31.6%，90% 时降到 10%），好处是第一段可以复用给不同总 token 数的实验。MiniCPM 的 WSD（[arXiv 2404.06395](https://arxiv.org/abs/2404.06395) 第 4 节）同理：从同一稳定段 checkpoint 出发、用不同长度的衰减段做实验，衰减占总 token 约 10% 就足够达到最好结果，2.5% 不够；因此它能用一条稳定段 + 多次短衰减做数据-模型 scaling 实验，而不必每个数据量从头训一次。
+
+工程含义：批大小的上限还受显存和并行方式约束（4.5 节的梯度累积、[08 篇](08-distributed-training.md)的数据并行），所以实际是"scaling 公式给目标 B，并行配置去凑"。用 Muon 的模型（Kimi K2、DeepSeek-V4）把更新 RMS 对齐到 AdamW 的量级，就是为了直接复用 AdamW 时代积累的学习率经验。
+
 ## 7. 混合精度：FP32、BF16、FP16、FP8
 
 ### 7.1 浮点格式
@@ -356,6 +426,8 @@ total_norm = torch.nn.utils.clip_grad_norm_(model.parameters(), max_norm=1.0)
 
 <div class="viz" id="fp-explorer"></div>
 <script src="/llm-fundamentals/assets/03-fp-explorer.js"></script>
+
+试一试：输入 70000，先预测 BF16 变成 70144、FP16 变成 inf，再输入 1e-7，预测 FP16 落在次正规区间变成约 1.19e-7，再看图核对。
 
 ### 7.2 实验：低精度会出什么问题
 
@@ -384,12 +456,15 @@ BF16 里 1.0 附近的间距是 0.0078，加 0.001 每次都被舍掉，权重�
 
 ### 7.3 为什么 BF16 成了默认
 
-FP16 精度比 BF16 高，但范围太小：梯度常常小于 6e-5，会下溢成 0。FP16 训练要用**损失缩放（loss scaling）**：反向前把 loss 乘一个大数 $S$（如 65536），梯度整体放大到 FP16 能表示的范围，更新前再除以 $S$。实验：
+FP16 精度比 BF16 高，但范围太小：最小正规数（normal）是 $6.1\times10^{-5}$；再往下是次正规数（subnormal），有效位数逐渐减少，最小约 $5.96\times10^{-8}$，比它的一半还小的数舍入成 0。大模型的很多梯度分量落在 $10^{-8}$ 以下或次正规区间，要么直接变 0，要么只剩一两位有效数字。FP16 训练要用**损失缩放（loss scaling）**：反向前把 loss 乘一个大数 $S$（如 65536），梯度整体放大到 FP16 能表示的范围，更新前再除以 $S$。实验：
 
 ```
 小梯度 FP16 直接转换: [0.0, 1.19e-07, 2.998e-05]
 乘 65536 后转 FP16 再除回: [9.997e-09, 1.0000e-07, 2.9996e-05]
+FP16 次正规数区间: ['6.1e-05->6.1e-05', '1e-06->1.01e-06', '1e-07->1.19e-07', '5.96e-08->5.96e-08', '2.9e-08->0']
 ```
+
+（原始输出的浮点位数更长，这里截短。）读法：1e-8 低于最小次正规数，直接变 0；1e-7 落在次正规区间，变成 1.19e-7（相对误差 19%）；1e-6 也是次正规数，误差约 1%。乘 65536 之后三者都进入正规区间，除回后误差都在 0.03% 以内。
 
 $S$ 太大又会上溢成 inf，所以实际用动态损失缩放：出现 inf 就跳过这一步并把 $S$ 减半，连续若干步正常再加倍（PyTorch 的 `torch.amp.GradScaler`）。
 
@@ -450,6 +525,36 @@ DeepSeek-V4-Flash: C = 6 x 13e9 x 32e12 = 2.50e+24 FLOPs; 按 H100 BF16 稠密�
 
 本篇只讲预训练的机制；SFT 与强化学习后训练复用同一套损失、反向和优化器，差别在数据和目标，见 [后训练与强化学习](15-post-training-rl.md)。
 
+## 10. 预训练数据流水线
+
+前面所有机制都假设"有一串干净的 token"。实际从原始网页到 GPU 上的 `[B, T]` 批次，中间是一条离线 + 在线的数据流水线。它决定的东西和模型结构一样多，而且是训练故障的常见来源。
+
+1. **抽取与过滤**：从 Common Crawl 等原始 HTML 抽正文；语言识别；启发式规则（过短、符号比例异常、重复行过多）；质量分类器（例如用"像不像教科书/百科"打分）；去除个人信息和有害内容。
+2. **去重**：完全相同的文档用哈希去重；近似重复用 **MinHash + LSH（局部敏感哈希，Locality-Sensitive Hashing）**。以 FineWeb（[arXiv 2406.17557](https://arxiv.org/abs/2406.17557) 3.4 节与附录 E）为例：每篇文档取词级 5-gram，用 112 个哈希函数各取最小值得到签名，分成 14 个桶、每桶 8 个；任何一个桶的 8 个值全部相同就判为重复，目标是捕捉相似度约 75% 以上的文档对，然后做传递聚类、每簇只留一篇。FineWeb 还发现跨所有快照全局去重反而变差，最终对每个 Common Crawl 快照单独去重。去重的价值：减少记忆和重复内容浪费的算力（[Lee et al. 2021](https://arxiv.org/abs/2107.06499)）。
+3. **配比（data mixture）**：网页、代码、数学、多语言、书籍各占多少 token，以及每类重复几遍（epoch）。Llama 3（[arXiv 2407.21783](https://arxiv.org/abs/2407.21783) 3.1.2 节）的最终配比约 50% 通用知识、25% 数学与推理、17% 代码、8% 多语言，靠知识分类器和小模型 scaling 实验决定；训练末段还用少量高质量数据做退火（annealing），配合学习率衰减。
+4. **分词与打包（packing）**：离线把所有文档分词成 token 文件（通常 uint32 的扁平数组 + 文档边界索引）。训练时把多篇文档首尾相接切成定长 T 的序列，中间插入 `<|endoftext|>`，不做填充，算力不浪费在 padding 上。打包后一个序列里有多篇不相关文档，所以要加**文档掩码（document mask）**：注意力只在同一文档内做（因果掩码 ∧ 同文档），位置编号也常在文档边界重置。Llama 3 报告说这个掩码在常规预训练中影响有限，但在很长序列的继续预训练里很重要；DeepSeek-V4 预训练也用样本级注意力掩码（第 02 篇"生产中怎么做"）。FlashAttention 的变长接口（`cu_seqlens`）就是为这种打包设计的，见 [06 篇](06-flashattention.md)。
+5. **确定性 dataloader 与续训游标**：几个月的训练一定会中断（硬件故障、loss 尖峰回滚）。要求是：给定全局随机种子和"已消费的样本数"，任何时候都能精确重放到同一位置。做法是把数据顺序设计成纯函数 `sample_index = f(seed, epoch, global_step, dp_rank, micro_step)`，checkpoint 里除了权重和优化器状态，还要存这个游标（已训练的 step / token 数）和各数据源的读取位置。不要依赖"打开文件后随机 shuffle"这种不可重放的状态；改变数据并行份数后游标要能换算。第 8 节说的"回滚并跳过坏 batch"也依赖它：先能精确定位是哪一批数据，才能跳过。
+
+一个最小的确定性打包采样器长这样（示意，不在本篇脚本里）：
+
+```python
+def batch_at(step, tokens, B, T, seed, dp_rank, dp_size):
+    """tokens: 打包好的一维 token 数组（文档之间已插入 EOS）。返回 x, y: [B, T]，只取决于参数。"""
+    n_seq = (len(tokens) - 1) // T                       # 能切出的定长序列数
+    s0 = (step * dp_size + dp_rank) * B                  # 全局游标：此前所有 rank 已消费的序列数
+    out = []
+    for s in range(s0, s0 + B):
+        epoch, pos = divmod(s, n_seq)
+        perm = np.random.default_rng(seed + epoch).permutation(n_seq)   # 每个 epoch 一个固定排列
+        out.append(tokens[perm[pos] * T: perm[pos] * T + T + 1])
+    xy = np.stack(out)                                   # [B, T+1]
+    return xy[:, :-1], xy[:, 1:]                         # x, y: [B, T]
+```
+
+本机核对（`tokens = np.arange(10_000)`，B=4，T=16，2 个数据并行 rank，共 624 条序列）：同一 `step` 调用两次结果逐元素相同；同一步 rank 0 和 rank 1 取到的 8 条序列互不重复；连续 156 步（2 个 epoch）后每条序列恰好被取到 2 次；`y` 恰好是 `x` 右移一位。
+
+续训时只需要恢复 `step`；同一 `step` 无论重启多少次都返回同样的批。
+
 ## 读论文时怎么定位
 
 训练层面的改进论文大多落在以下几个位置，读时先判断改的是哪一处：
@@ -458,14 +563,82 @@ DeepSeek-V4-Flash: C = 6 x 13e9 x 32e12 = 2.50e+24 FLOPs; 按 H100 BF16 稠密�
 - **低精度**（FP8、FP4、MX 格式）：看缩放粒度、哪些算子保留高精度、累加精度怎么保证，以及验证的 token 数（DeepSeek-V3 用约 1T token 验证）。只报告短训练 loss 的低精度论文，长训练中可能出现后期发散。
 - **显存**（重计算策略、激活压缩、优化器状态量化）：看省下的显存换来多少额外计算，是否改变数值结果。
 - **稳定性**（QK-Norm、QK-Clip、z-loss、新归一化）：看它是否只在特定结构（如 MLA）下才需要，以及是否改动了推理计算图。
-- **调度和 scaling law**（WSD、batch size 调度）：看结论是否依赖特定的数据和模型规模区间。
+- **调度和 scaling law**（WSD、批大小调度、μP）：看结论是否依赖特定的数据和模型规模区间；拟合用的算力区间（DeepSeek LLM 是 1e17–2e19 FLOPs）离目标规模外推了几个数量级。
+- **数据**（过滤分类器、去重、配比）：看对照实验是否固定了 token 数和模型，评测集是否被去重/污染检查覆盖；FineWeb 的"全局去重反而变差"说明这类结论要在目标规模上复核。
 
 ## 动手练习
 
-1. **验证 $\ln V$**：把代码 (a) 中 $V$ 改成 1000、`W` 的初始化乘 0.01，初始 loss 应接近 $\ln 1000=6.91$；把乘数改成 10，loss 会远大于 6.91。解释原因（logits 尺度过大时 softmax 接近 one-hot）。
-2. **给 GELU 写手动反向**：在 (a) 的线性层后加一层 GELU，手写反向并与 autograd 对比。预期最大误差在 1e-15 量级以下（float64）。
-3. **显存与序列长度**：在 (b) 中把 $T$ 从 256 改成 512（同时把 `TinyGPT` 的 `T` 参数改大）。预期激活接近翻倍以上（注意力部分随 $T^2$ 增长，但 `scaled_dot_product_attention` 在 MPS 上的保存策略会影响具体数字）；对照交互计算器的公式解释差距。
-4. **BF16 主权重的后果**：在 (d) 中把模型转成 `bfloat16` 后用 AdamW 训练，学习率降到 1e-4。预期 loss 下降明显慢于 FP32 甚至停滞，原因见第 7.2 节的累加实验。
+参考解答都在 [code/solutions/](https://github.com/Folobe26/yifanswe.github.io/tree/master/llm-fundamentals/code/solutions)，在任意目录用 `python <仓库>/llm-fundamentals/code/solutions/03_exK.py` 运行。下面的数字是本机真实输出。
+
+**练习 1：验证 $\ln V$。**把代码 (a) 中 $V$ 改成 1000（B=64），`W` 的初始化乘数分别取 0.01、0.1、1、10，打印初始 loss。**预期：**乘数 0.01 时 loss = 6.910（$\ln 1000 = 6.908$，误差 < 0.01）；乘数 10 时 loss ≈ 90（远大于 6.91）。解释原因。
+
+<details markdown="1"><summary>参考解答</summary>
+
+`solutions/03_ex1.py` 输出：
+
+```
+W 乘数  0.01: 初始 loss =    6.910   ln(V) = 6.908   logits 标准差   0.028   平均最大概率 0.001
+W 乘数   0.1: 初始 loss =    6.975   ln(V) = 6.908   logits 标准差   0.287   平均最大概率 0.002
+W 乘数   1.0: 初始 loss =   10.894   ln(V) = 6.908   logits 标准差   2.844   平均最大概率 0.268
+W 乘数  10.0: 初始 loss =   90.318   ln(V) = 6.908   logits 标准差  28.429   平均最大概率 0.911
+```
+
+logits 标准差 28 时，softmax 几乎是 one-hot（最大概率平均 0.91），但这个"最自信的答案"是随机的，正确 token 的 logit 通常比最大值低几十，$-\log p_y$ 就是几十到上百。初始化要让 logits 很小，这就是第 02 篇用标准差 0.02 初始化的原因。
+
+</details>
+
+**练习 2：给 GELU 写手动反向。**在 (a) 的线性层前加一层 `D→16` 的线性层 + GELU，手写反向并与 autograd 对比。**预期：**三个梯度的最大误差都在 1e-16 量级（float64，< 1e-15）。
+
+<details markdown="1"><summary>参考解答</summary>
+
+关键一行：$\text{GELU}(u) = u\,\Phi(u)$，$\text{GELU}'(u) = \Phi(u) + u\,\varphi(u)$（$\Phi$、$\varphi$ 是标准正态的 CDF 和 PDF），所以 `du = da * (Phi + u * phi)`，反向要用前向保存的 $u$——这就是 4.2 节表格里"GELU 的输入 8 字节"的来源。`solutions/03_ex2.py` 输出：
+
+```
+dW1: shape=(8, 16)  max|手写-autograd| = 5.55e-17
+dW2: shape=(16, 10)  max|手写-autograd| = 5.55e-17
+dx: shape=(4, 8)  max|手写-autograd| = 2.78e-17
+```
+
+</details>
+
+**练习 3：显存与序列长度。**在 (b) 中保持 B=8，把 $T$ 从 256 改成 512、1024（`TinyGPT(T=...)` 同步改大），记录激活显存。**预期：**（本机 MPS）784.3 → 1720.6 → 4361.2 MiB（±2%），即 T 翻倍时激活是 2.19 倍、再翻倍是 2.53 倍，超过线性。用 $\alpha T + \beta T^2$ 拟合前两点，预测 T=1024，看误差多大。
+
+<details markdown="1"><summary>参考解答</summary>
+
+`solutions/03_ex3.py` 输出：
+
+```
+T=  256  激活 =    784.3 MiB   每 token  392.2 KiB
+T=  512  激活 =   1720.6 MiB   每 token  430.2 KiB
+T= 1024  激活 =   4361.2 MiB   每 token  545.1 KiB
+```
+
+每 token 的激活随 T 增长，说明有 $T^2$ 项：MPS 上的 `scaled_dot_product_attention` 不是 FlashAttention，会为反向保存 `[B,H,T,T]` 大小的中间结果。用前两点解 $\alpha T + \beta T^2$：$\beta = (1720.6 - 2\times784.3)/(512^2 - 2\times256^2) = 1.16\times10^{-3}$ MiB，$\alpha = 2.77$ MiB；预测 T=1024 为 $2833 + 1216 = 4049$ MiB，比实测 4361 低 7%（MPS 的保存策略不完全是两项式）。对照 4.2 节：线性项对应 $34TBD$ 那一类张量，$T^2$ 项对应 $5HT^2B$；在 CUDA 上用 FlashAttention 时第二项消失，每 token 激活应基本不随 T 变。
+
+</details>
+
+**练习 4：BF16 主权重的后果。**把 (d) 的模型整体转成 `bfloat16`（权重和 AdamW 状态都是 BF16，没有 FP32 主权重），学习率 1e-4，训练 600 步，与同设置的 FP32 对比。**预期：**FP32 第 599 步全数据 loss 1.685，BF16 为 2.879（±0.05）；BF16 的中间层权重有约 42% 的元素 600 步后一位都没变。
+
+<details markdown="1"><summary>参考解答</summary>
+
+`solutions/03_ex4.py` 输出：
+
+```
+torch.float32   loss@0/100/300/599 = [3.455, 3.112, 2.569, 1.685]   隐藏层权重 600 步后仍未变的比例 0.0%
+torch.bfloat16  loss@0/100/300/599 = [3.456, 3.289, 3.069, 2.879]   隐藏层权重 600 步后仍未变的比例 42.3%
+```
+
+AdamW 每步的更新量约为 $\eta = 10^{-4}$，而 BF16 里数值 $w$ 附近的间距约为 $|w|\times 2^{-8}$（eps 7.8e-3 的一半是舍入阈值）。$|w|$ 大于约 0.026 的权重，$10^{-4}$ 的更新小于半个间距，加上去被舍掉——和 7.2 节"1.0 + 1e-3 在 BF16 里不变"是同一件事。这就是生产必须保留 FP32 主权重（或用随机舍入、Kahan 求和等补偿）的原因。
+
+</details>
+
+## 自检：你现在应该能
+
+- 不查资料写出 $\partial\mathcal{L}/\partial z = (p-\text{onehot}(y))/B$ 和 softmax 单独的反向 $dS = P\circ(dP-\text{rowsum}(P\circ dP))$，并用 3 个数手算核对（3.2、3.3 节）。
+- 给定参数量 N，说出 BF16 混合精度 + AdamW 的静态显存是 16N 字节，并说出 8B 模型为什么一张 80 GB 卡训不下（128 GB）。
+- 用 $34TBD + 5HT^2B$ 估算一层激活，并指出 34 里 MLP 占 19、注意力占 11、LayerNorm 占 4，FlashAttention 去掉的是哪一项。
+- 解释为什么权重更新必须在 FP32 主权重上做（1.0 + 10000×1e-3 在 BF16 里仍是 1.0），以及 FP16 为什么要 loss scaling（最小次正规数 5.96e-8）。
+- 用 $6ND$ 估出一次预训练的 FLOPs 和 GPU 小时；说出 WSD 为什么方便做 scaling 实验、续训时 dataloader 必须保存什么。
 
 ## 延伸阅读
 
@@ -481,4 +654,8 @@ DeepSeek-V4-Flash: C = 6 x 13e9 x 32e12 = 2.50e+24 FLOPs; 按 H100 BF16 稠密�
 - Loshchilov & Hutter, [Decoupled Weight Decay Regularization（AdamW）](https://arxiv.org/abs/1711.05101)
 - Hu et al., [MiniCPM（WSD 调度）](https://arxiv.org/abs/2404.06395)
 - Chowdhery et al., [PaLM](https://arxiv.org/abs/2204.02311)（z-loss）
+- Yang et al., [Tensor Programs V: Tuning Large Neural Networks via Zero-Shot Hyperparameter Transfer（μP）](https://arxiv.org/abs/2203.03466)；官方实现 [microsoft/mup](https://github.com/microsoft/mup)
+- DeepSeek-AI, [DeepSeek LLM: Scaling Open-Source Language Models with Longtermism](https://arxiv.org/abs/2401.02954)（第 3.1 节超参 scaling）
+- Penedo et al., [The FineWeb Datasets](https://arxiv.org/abs/2406.17557)（3.4 节与附录 E：MinHash 去重）；Lee et al., [Deduplicating Training Data Makes Language Models Better](https://arxiv.org/abs/2107.06499)
+- Llama Team, [The Llama 3 Herd of Models](https://arxiv.org/abs/2407.21783)（3.1 节数据配比、3.2 节文档掩码）
 - Kaplan et al., [Scaling Laws for Neural Language Models](https://arxiv.org/abs/2001.08361)；Hoffmann et al., [Chinchilla](https://arxiv.org/abs/2203.15556)

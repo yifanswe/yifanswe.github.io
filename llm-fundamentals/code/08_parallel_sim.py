@@ -52,16 +52,16 @@ def worker(rank, port):
     log = (lambda *a: print(*a, flush=True)) if rank == 0 else (lambda *a: None)
 
     # ---------- 1. 集合通信语义 ----------
-    x = torch.arange(4, dtype=torch.float32) + 10 * rank        # x: [4]，rank r 持有 [10r, 10r+1, 10r+2, 10r+3]
+    x = torch.arange(WORLD, dtype=torch.float32) + 10 * rank    # x: [N]，WORLD=4 时 rank r 持有 [10r, 10r+1, 10r+2, 10r+3]
     y = x.clone(); dist.all_reduce(y)                            # 所有 rank 得到逐元素和
-    gathered = [torch.empty(4) for _ in range(WORLD)]; dist.all_gather(gathered, x)
+    gathered = [torch.empty(WORLD) for _ in range(WORLD)]; dist.all_gather(gathered, x)
     rs = torch.empty(1); dist.reduce_scatter(rs, list(x.clone().chunk(WORLD)))  # gloo 可能不支持，下面兜底
     log("[集合通信] rank0 的 x =", x.tolist())
     log("  all_reduce(sum)      ->", y.tolist())
     log("  all_gather           ->", torch.stack(gathered).tolist())
     log("  reduce_scatter rank0 ->", rs.tolist(), "（= all_reduce 结果的第 0 块）")
 
-    big = torch.randn(1 << 20) * (rank + 1)                     # big: [1M] float32 = 4 MB
+    big = torch.randn((1 << 20) // WORLD * WORLD) * (rank + 1)  # big: [≈1M] float32 ≈ 4 MB，长度取 N 的整数倍
     ref = big.clone(); dist.all_reduce(ref)
     mine, sent = ring_all_reduce(big)
     log(f"  手写 ring all-reduce 与内置结果最大误差 = {(mine - ref).abs().max().item():.2e}")

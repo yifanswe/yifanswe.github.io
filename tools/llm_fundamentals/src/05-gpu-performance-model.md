@@ -4,11 +4,13 @@ desc: 用"算力 vs 带宽"两个数估算任何算子和一次 decode 的耗时
 date: 2026/12/26
 ---
 
-**这一篇解决什么问题：** [04 篇](04-inference-kv-cache.md)说 prefill 受算力限制、decode 受带宽限制。本篇把这句话变成可以计算的模型：给定硬件的峰值算力和带宽、给定算子的计算量和搬运量，算出它最快能跑多快、瓶颈在哪、加 batch 或换精度能改善多少。
+## 这一篇解决什么问题
+
+[04 篇](04-inference-kv-cache.md)说 prefill 受算力限制、decode 受带宽限制。本篇把这句话变成可以计算的模型：给定硬件的峰值算力和带宽、给定算子的计算量和搬运量，算出它最快能跑多快、瓶颈在哪、加 batch 或换精度能改善多少。
 
 **读完能做什么：** 不跑代码，估出 8B 模型在 H100/B200/Mac 上单用户 decode 的 tok/s 上限；判断一个 kernel 是该优化计算还是该优化访存；看懂 kernel 融合、CUDA graph 为什么能提速。
 
-**预计用时：** 阅读 2 小时 + 动手 3 小时（跑 `05_roofline.py`、玩交互图、做练习）。
+**预计用时：** 全篇约 5 小时（阅读 2 + 动手 3）；两周核心路线只读其中一部分，见 [00 篇路线图](00-overview.md)。
 
 讲解顺序参考 Google DeepMind 的 *How To Scale Your Model* 第 1 章（roofline）：先分别算"计算时间"和"搬运时间"，再定义算术强度，然后画 roofline，最后落到矩阵乘。硬件数字来自 NVIDIA 官方规格页和 Hopper 架构白皮书博客。
 
@@ -31,7 +33,7 @@ GPU 的计算单元叫 SM（Streaming Multiprocessor），每个 SM 里有张量
 <figure>
 <svg viewBox="0 0 640 250" width="100%" xmlns="http://www.w3.org/2000/svg" font-size="13">
 <rect x="20" y="20" width="160" height="36" fill="#c00000"/><text x="28" y="43" fill="#fff">寄存器 Registers</text>
-<text x="195" y="43">每 SM 256 KB（H100 共 132 SM）</text>
+<text x="195" y="43">每 SM 256 KB（H100 SXM 共 132 SM）</text>
 <rect x="20" y="66" width="220" height="36" fill="#e46c0a"/><text x="28" y="89" fill="#fff">共享内存 / L1（SRAM）</text>
 <text x="255" y="89">每 SM 可配到 228 KB，片上，程序可控</text>
 <rect x="20" y="112" width="320" height="36" fill="#f0a030"/><text x="28" y="135">L2 缓存</text>
@@ -50,20 +52,23 @@ GPU 的计算单元叫 SM（Streaming Multiprocessor），每个 SM 里有张量
 |---|---|---|---|
 | 主存 | 80 GB HBM3 | 180 GB HBM3e | 16 GB 统一内存（CPU/GPU 共用） |
 | 主存带宽 | 3.35 TB/s | 8 TB/s | 规格推算约 68 GB/s；实测约 60 GB/s |
-| BF16 稠密算力 | 989 TFLOPS | 约 2,250 TFLOPS（推算） | 实测 FP16 2.34 TFLOPS（Apple 标称 2.6 TFLOPS） |
+| 半精度稠密算力（H100/B200 为 BF16 Tensor Core；M1 为 FP16） | 989 TFLOPS | 约 2,250 TFLOPS（推算） | 实测 FP16 matmul 2.34 TFLOPS |
+| FP32 算力 | 67 TFLOPS（非 Tensor Core） | 未在本文核实 | Apple 标称 2.6 TFLOPS |
 | FP8 稠密算力 | 1,979 TFLOPS | 4,500 TFLOPS | — |
-| 拐点（BF16 算力/带宽） | 约 295 FLOP/B | 约 281 FLOP/B | 实测约 39 FLOP/B |
+| 拐点（半精度算力/带宽） | 约 295 FLOP/B | 约 281 FLOP/B | 实测约 39 FLOP/B（FP16 实测值之比） |
 | 片上 | 每 SM 228 KB 共享内存，L2 50 MB | 未在本文核实 | — |
 
 数字来源与换算口径：
 
-- H100：[NVIDIA H100 规格页](https://www.nvidia.com/en-us/data-center/h100/)标的 BF16 1,979 TFLOPS、FP8 3,958 TFLOPS 带星号"with sparsity"（2:4 结构化稀疏），稠密值是一半。SM 数、共享内存、L2、寄存器来自 [Hopper 架构深度解析](https://developer.nvidia.com/blog/nvidia-hopper-architecture-in-depth/)。
+- H100：[NVIDIA H100 规格页](https://www.nvidia.com/en-us/data-center/h100/)（SXM 列）标的 BF16 1,979 TFLOPS、FP8 3,958 TFLOPS 带星号"with sparsity"（2:4 结构化稀疏），稠密值是一半；FP32 67 TFLOPS 不带星号；显存带宽 3.35 TB/s。拐点 989 ÷ 3.35 ≈ 295。同一规格页的 H100 NVL 列是另一种卡：94 GB、3.9 TB/s、BF16 稠密约 835 TFLOPS（1,671 的一半），拐点约 214；本系列引用 Qwen4 部署论文时用的是 NVL，其余默认 SXM。SM 数、共享内存、L2、寄存器来自 [Hopper 架构深度解析](https://developer.nvidia.com/blog/nvidia-hopper-architecture-in-depth/)。
 - B200：[DGX B200 规格页](https://www.nvidia.com/en-us/data-center/dgx-b200/)给的是 8 卡整机：1,440 GB、64 TB/s、FP8 72 PFLOPS（脚注：稀疏口径，稠密为一半）。除以 8 得单卡 180 GB、8 TB/s、FP8 稠密 4.5 PFLOPS；BF16 按 FP8 的一半推算。
 - M1：Apple 只公布 GPU 2.6 TFLOPS（FP32）和统一内存架构；Apple 没有公布内存带宽；68 GB/s 是按公开报道的 LPDDR4X-4266、128 位总线推算（4266 MT/s × 16 字节 ≈ 68.3 GB/s），不是官方数字。表里的实测值来自本文第 6 节。
 
 **拐点（ridge point）**这一行最重要：它是"每从显存读 1 字节，至少要做多少次运算才能让计算单元不闲着"。H100 是 295。记住这个数。
 
 ## 3. 算术强度
+
+**算术强度（Arithmetic Intensity，记作 $I$）**是一个算子每从显存搬 1 字节做多少次浮点运算：
 
 $$I = \frac{\text{FLOPs}}{\text{搬运字节数}} \quad (\text{FLOP/byte})$$
 
@@ -78,19 +83,19 @@ $I$ 只取决于算子本身和数据类型，和硬件无关。$I$ 小于硬件
 
 $$I = \frac{2BDF}{2(BD + DF + BF)} \approx B \quad (\text{当 } B \ll D, F)$$
 
-推理时 $D, F$ 是模型维度（几千），$B$ 是这一步同时处理的 token 数。所以 **BF16 矩阵乘的算术强度约等于 token 批大小**。在 H100 上，$B$ 要超过约 295 个 token 才能吃满算力。
+推理时 $D, F$ 是模型维度（几千），$B$ 是这一步同时处理的 token 数。所以 **BF16 矩阵乘的算术强度约等于 token 批大小**。在 H100 SXM 上，$B$ 要超过约 295 个 token 才能吃满算力。
 
 - prefill：$B$ = prompt 长度 × 请求数，动辄几千，算力受限；
 - decode：$B$ = 并发序列数，常见 1–256（与 [04 篇](04-inference-kv-cache.md) 一致），较小时带宽受限；
 - 训练：每步几百万 token，算力受限。
 
-**例：decode 的注意力**。每条序列有自己的 KV cache，没有跨序列共享的"权重"。一条序列、上下文 $s$ 个 token、$H$ 个 query 头、$H_{kv}$ 个 KV 头、head_dim $d_h$：FLOPs $\approx 4 H s d_h$（$QK^\top$ 和 $\cdot V$ 各 $2Hsd_h$），读 KV $= 2 \times 2 H_{kv} s d_h$ 字节（K 和 V，BF16）。
+**例：decode 的注意力**。每条序列有自己的 KV 缓存，没有跨序列共享的"权重"。一条序列、上下文 $s$ 个 token、$H$ 个 query 头、$H_{kv}$ 个 KV 头、head_dim $d_h$：FLOPs $\approx 4 H s d_h$（$QK^\top$ 和 $\cdot V$ 各 $2Hsd_h$），读 KV $= 2 \times 2 H_{kv} s d_h$ 字节（K 和 V，BF16）。
 
 $$I_{\text{attn-decode}} = \frac{4 H s d_h}{4 H_{kv} s d_h} = \frac{H}{H_{kv}}$$
 
 Qwen3-8B 是 32/8 = 4 FLOP/B，**和 batch、上下文长度都无关**。加 batch 能让线性层的强度上去，但救不了 decode 注意力。这就是为什么长上下文 decode 的瓶颈落在读 KV 上，也是 GQA（提高 $H/H_{kv}$）、MLA、稀疏注意力（少读 KV）存在的理由（[11](11-kv-compression.md)、[12](12-sparse-attention.md)）。
 
-## 4. Roofline 图
+## 4. Roofline 图（屋顶线模型，Roofline Model）
 
 把上面两条约束画在一张对数坐标图上：横轴算术强度 $I$，纵轴可达 FLOP/s。
 
@@ -101,7 +106,7 @@ $$\text{可达 FLOP/s} = \min(\text{峰值 FLOP/s},\ I \times \text{带宽})$$
 <div class="viz" id="roofline-explorer"></div>
 <script src="/llm-fundamentals/assets/05-roofline-explorer.js"></script>
 
-在交互图里试：选 H100 和"decode：线性层"，把 B 从 1 拉到 1024，红点沿斜线上升，到 B≈256–512 之间变绿进入平台；换成"decode：注意力读 KV"，B 怎么拉强度都停在 4；换成 M1，拐点只有约 39，B=64 就接近吃满。
+试一试：选 H100 和"decode：线性层"，先预测 B 到多少点会变绿（答案：约 295，拐点），再拖动核对。具体现象：选 H100 和"decode：线性层"，把 B 从 1 拉到 1024，红点沿斜线上升，到 B≈256–512 之间变绿进入平台；换成"decode：注意力读 KV"，B 怎么拉强度都停在 4；换成 M1，拐点只有约 39，B=64 就接近吃满。
 
 ## 5. 算 decode 的速度上限
 
@@ -117,9 +122,9 @@ $$\text{tok/s 上限} \approx \frac{\text{带宽}}{\text{每 token 读取的字�
 | B200（DGX 整机 ÷ 8 推算） | 8 TB/s | 1.9 ms → 约 530 tok/s |
 | M1（实测约 60 GB/s） | — | 0.25 s → 约 4 tok/s（而且 16 GB 内存放不下 BF16 权重） |
 
-**MoE 模型**：只算激活参数。Qwen4-35B-A3B 每 token 激活约 3B 参数，FP8 权重约 3 GB；H100 NVL（规格页 3.9 TB/s）上的纯带宽上限超过 1,000 tok/s。[arXiv 2612.17856](https://arxiv.org/abs/2612.17856) 实测单请求 222 tok/s（vLLM，不开 MTP）。差距说明单用户 decode 并没有贴着带宽屋顶跑：这时每步的计算很少，kernel 启动、调度、MoE 路由、注意力等固定开销占了大头（该论文没有逐项拆解，这里不给具体比例）。这类"小 batch 跑不满带宽"的问题，正是下一节 kernel 融合和 CUDA graph 要解决的。
+**混合专家（Mixture of Experts，MoE）模型**：只算激活参数。Qwen4-35B-A3B 每 token 激活约 3B 参数，FP8 权重约 3 GB；H100 NVL（94 GB、规格页 3.9 TB/s）上的纯带宽上限超过 1,000 tok/s。[arXiv 2612.17856](https://arxiv.org/abs/2612.17856) 实测单请求 222 tok/s（vLLM，不开 MTP）。差距说明单用户 decode 并没有贴着带宽屋顶跑：这时每步的计算很少，kernel 启动、调度、MoE 路由、注意力等固定开销占了大头（该论文没有逐项拆解，这里不给具体比例）。这类"小 batch 跑不满带宽"的问题，正是下一节 kernel 融合和 CUDA graph 要解决的。
 
-**batch 的作用**：batch=B 时，权重读一次服务 B 个 token，线性层强度 ≈ B，每步时间在 B 小于拐点之前几乎不变，吞吐线性增长；KV 部分的读取量随 B 线性增长，所以长上下文、大 batch 时 KV 读取最终成为主导。[04 篇](04-inference-kv-cache.md#3-prefill-decode)的 batch 实验就是这条曲线。
+**batch 的作用**：batch=B 时，权重读一次服务 B 个 token，线性层强度 ≈ B，每步时间在 B 小于拐点之前几乎不变，吞吐线性增长；KV 部分的读取量随 B 线性增长，所以长上下文、大 batch 时 KV 读取最终成为主导。[04 篇第 3 节](04-inference-kv-cache.md#3-prefill-decode)的 batch 实验就是这条曲线。
 
 ## 6. 在 Mac 上实测
 
@@ -183,16 +188,16 @@ M1（8 核 GPU，16 GB）上的真实输出：
 
 roofline 假设算子足够大。decode 时每步要跑几百个小 kernel，另一类开销开始主导：
 
-- **kernel 启动开销**：CPU 每发起一次 GPU 计算都有固定成本。本机实测一个 16 元素的 `add_` 约 4–5 µs。一个 40 层模型每层十几个算子，每步 decode 就是几百次启动，加起来可达毫秒级，和 H100 上 4.5 ms 的带宽下限同一数量级。
+- **kernel 启动开销**：CPU 每发起一次 GPU 计算都有固定成本。本机实测一个 16 元素的 `add_` 约 4–5 µs。一个 40 层模型每层十几个算子，每步 decode 就是几百次启动，加起来可达毫秒级，和 H100 SXM 上 4.5 ms 的带宽下限同一数量级。
 - **kernel 融合（fusion）**：把多个逐元素操作（如 RMSNorm → 乘权重 → 激活）合成一个 kernel，中间结果留在寄存器/共享内存里，不回 HBM。它同时减少启动次数和搬运字节，把一串 $I=0.25$ 的算子变成一个。FlashAttention 把整个注意力融合成一个 kernel，是融合思路的极致，见 [06 篇](06-flashattention.md)。
-- **CUDA graph**：先把一整步 decode 的几百个 kernel 调用"录制"成一张图，之后每步只需一次提交就能回放，CPU 端开销几乎消失。代价是形状必须固定，所以引擎会为若干个常用 batch 大小各录一张。vLLM 的 [CUDA Graphs 设计文档](https://docs.vllm.ai/en/latest/design/cuda_graphs.html)区分了纯 decode（含投机 decode）批和 prefill/混合批，分别捕获"完整图"和"分段图"（注意力等不支持的算子留在图外）；同时 vLLM V1 [默认启用 torch.compile](https://docs.vllm.ai/en/latest/design/torch_compile.html) 做融合，并在开始服务前完成全部编译。
+- **CUDA graph**：先把一整步 decode 的几百个 kernel 调用"录制"成一张图，之后每步只需一次提交就能回放，CPU 端开销几乎消失。代价是形状必须固定，所以引擎会为若干个常用批大小各录一张。vLLM 的 [CUDA Graphs 设计文档](https://docs.vllm.ai/en/latest/design/cuda_graphs.html)区分了纯 decode（含投机解码）批和 prefill/混合批，分别捕获"完整图"和"分段图"（注意力等不支持的算子留在图外）；同时 vLLM V1 [默认启用 torch.compile](https://docs.vllm.ai/en/latest/design/torch_compile.html) 做融合，并在开始服务前完成全部编译。
 
 <div class="callout todo"><strong>TODO（需要 NVIDIA GPU）：</strong>用 Nsight Systems（<code>nsys profile</code>）看一步 decode 的 kernel 时间线，量化启动间隙和开/关 CUDA graph 的差别；用 Nsight Compute（<code>ncu</code>）对单个 GEMM 和注意力 kernel 测实际 DRAM 带宽与 Tensor Core 利用率，把点画到 H100 的 roofline 上。</div>
 
 <div class="callout prod"><strong>生产中怎么做：</strong>
 <ul>
 <li>做容量规划先用 roofline 估：decode 上限 = 带宽 / (激活权重字节 + 平均 KV 读取字节)，prefill 上限 = 算力 / (2 × 激活参数 × token 数)。实测离上限的差距就是优化空间。</li>
-<li>decode 的吞吐靠大 batch（连续批处理，<a href="/llm-fundamentals/serving-systems/">07 篇</a>）把线性层推过拐点；单用户延迟靠 CUDA graph、算子融合和投机解码/MTP。</li>
+<li>decode 的吞吐靠大 batch（连续批处理，07 篇 <a href="/llm-fundamentals/serving-systems/">推理服务系统</a>）把线性层推过拐点；单用户延迟靠 CUDA graph、kernel 融合和投机解码/MTP。</li>
 <li>低精度同时作用在两个屋顶上：FP8/FP4 权重让带宽屋顶下的 decode 快一倍以上，FP8/FP4 Tensor Core 让算力屋顶抬高。DeepSeek-V4-Flash 发布的权重即为 FP8（专家为 FP4），Qwen4 部署用 FP8 权重 + NVFP4 KV（<a href="/llm-fundamentals/inference-kv-cache/">04 篇</a>）。</li>
 <li>长上下文 decode 的注意力强度是 H/H_kv，与 batch 无关，所以 2025–2026 年的新架构直接从结构上减少 KV 读取（MLA、稀疏注意力、线性注意力混合）。</li>
 </ul></div>
@@ -203,15 +208,34 @@ roofline 假设算子足够大。decode 时每步要跑几百个小 kernel，另
 
 1. **它移动的是点还是屋顶？** 提高算术强度（融合、分块、增大 batch、GQA）是把点往右移；量化、新硬件是抬高屋顶。
 2. **它的工作负载在拐点哪一侧？** 对带宽受限的 decode 减少 FLOPs 没有用；对算力受限的 prefill 减少访存也没有用。很多"FLOPs 减少 X%"的论文在 decode 上测不出加速，原因就在这里。
-3. **它报告的是什么 batch、什么序列长度、什么硬件？** 同一个 kernel 在 M1（拐点约 39）、H100（295）、B200（约 281）上的瓶颈可能不同。只在 batch=1 测的结论不能直接搬到高并发服务。
+3. **它报告的是什么 batch、什么序列长度、什么硬件？** 同一个 kernel 在 M1（拐点约 39）、H100 SXM（295）、B200（约 281）上的瓶颈可能不同。只在 batch=1 测的结论不能直接搬到高并发服务。
 4. **它离屋顶多远？** 好的论文会给出达到的 TFLOPS 或 GB/s 占峰值的百分比；只报"比基线快 2 倍"而基线本身只有峰值 20% 的，要打折看。
 
 ## 动手练习
 
-1. **改精度重画。** 在 `05_roofline.py` 的 decode 形状实验里把 `torch.float16` 换成 `torch.float32`。预期：B=1 的耗时约翻倍（字节翻倍）；同样 B 下强度减半（$I \approx B/2$），所以进入算力受限所需的 B 约翻倍（M1 FP32 峰值约 2 TFLOPS，临界 B 约 60–70）。
-2. **手算强度。** 对 Qwen4-35B-A3B 的一个 QSA 层（16 个 query 头、2 个 KV 头、head_dim 256），算 decode 时读 KV 的算术强度。预期：$16/2 = 8$ FLOP/B，仍远低于 H100 拐点。
-3. **估算 B200 的临界 batch。** 用表中数字算 BF16 和 FP8 下线性层进入算力受限所需的 token 数。预期：BF16 约 281；FP8 下 FLOP/s 翻倍、每元素字节减半，强度 $\approx 2B$，临界 B 仍在 280 左右。
-4. **测启动开销对小模型的影响。** 回到 [04 篇](04-inference-kv-cache.md)的 `04_kv_cache.py`：batch=1 每步约 10–14 ms（随机器负载波动）。模型 26.7M 参数（FP32 约 107 MB），按本机约 60 GB/s 算带宽下限不到 2 ms。预期：剩下约 10 ms 主要是 8 层 × 十几个算子的启动和 Python 开销——这就是 CUDA graph 和融合要消除的部分。
+**练习 1：改精度重画。** 在 `05_roofline.py` 的 decode 形状实验里把 `torch.float16` 换成 `torch.float32`。**预期：**理论上 B=1 的耗时翻倍（权重 32 MiB → 64 MiB）；同样 B 下强度减半（$I \approx B/2$）。实测比值在 1.4–2.0 倍之间都算符合（见解答里的负载影响）。
+
+<details markdown="1"><summary>参考解答</summary>带宽受限区的时间 = 字节 / 带宽，字节翻倍所以时间翻倍。强度 $=2BDF/(4(BD+DF+BF))\approx B/2$，进入算力受限所需的 B 也约翻倍。本机复核时 GPU 正被其他进程占用（方阵 4096 只测到 FP16 0.51 TFLOPS，空闲时是 2.34），同一次运行里 B=1：FP16 2.10 ms、FP32 2.87 ms（1.37 倍）；方阵 4096：FP16 0.51、FP32 0.43 TFLOPS。负载下比值偏离 2 倍，说明这时瓶颈已经不全是 HBM 带宽。先关掉占 GPU 的程序再测；空闲机器上应接近 2 倍。</details>
+
+**练习 2：手算强度。** 对 Qwen4-35B-A3B 的一个 QSA 层（16 个 query 头、2 个 KV 头、head_dim 256），算 decode 时读 KV 的算术强度（BF16 KV）。**预期：**精确值 8 FLOP/字节。
+
+<details markdown="1"><summary>参考解答</summary>FLOPs $=4Hsd_h = 4\cdot16\cdot s\cdot256$；字节 $=2\cdot2\cdot H_{kv}sd_h = 4\cdot2\cdot s\cdot256$；比值 $16/2=8$，远低于 295。若 KV 换成 FP8（b=1），字节减半，强度变 16；NVFP4 约 32。降精度是 decode 注意力少数能直接提高强度的手段之一。</details>
+
+**练习 3：估算 B200 的临界 batch。** 用表中数字算 BF16 和 FP8 下线性层进入算力受限所需的 token 数。**预期：**BF16 2,250/8 ≈ 281；FP8 也约 281。
+
+<details markdown="1"><summary>参考解答</summary>BF16：$I\approx B$，临界 $B = 2.25\times10^{15}/8\times10^{12} \approx 281$。FP8：峰值 4.5 PFLOPS → 拐点 562 FLOP/字节；但每元素 1 字节，$I = 2BDF/(BD+DF+BF)\approx 2B$，所以 $2B=562$，B 仍约 281。结论：换 FP8 不改变"多少 token 才吃满算力"，只把两个屋顶同时抬高一倍。</details>
+
+**练习 4：测启动开销对小模型的影响。** 回到 [04 篇](04-inference-kv-cache.md)的 `04_kv_cache.py`：batch=1 每步约 10–14 ms。模型 26.7M 参数（FP32 约 107 MB），按本机约 60 GB/s 算带宽下限。**预期：**带宽下限 107 MB / 60 GB/s ≈ 1.8 ms，剩下约 8–12 ms 是启动与 Python 开销。
+
+<details markdown="1"><summary>参考解答</summary>每层约十几个算子（4 个线性层、注意力里的 cat/repeat/matmul/mask/softmax、MLP、两次归一化、残差），8 层加 embedding/输出约 120–150 次 kernel 启动；按本机 `add_` 实测每次约 4.2 µs，仅 GPU 启动就约 0.5–0.6 ms，其余是 PyTorch 的 Python 分派和 MPS 命令缓冲提交开销。这就是 CUDA graph（一次提交整步）和 torch.compile（减少算子数、去掉 Python 分派）要消掉的部分，见 [06 篇的 torch.compile 实测](06-flashattention.md#torch-compile)。</details>
+
+## 自检：你现在应该能
+
+- 说出 H100 SXM 的 BF16 稠密算力（989 TFLOPS）、带宽（3.35 TB/s）和拐点（约 295 FLOP/字节），并说明规格页上 1,979 为什么要除以 2。
+- 写出 $X[B,D]\times W[D,F]$ 的 FLOPs 与字节数，并说明 $I\approx B$ 的条件。
+- 解释 decode 注意力的强度为什么是 $H/H_{kv}$，与批大小和上下文长度都无关。
+- 不跑代码估出 Qwen3-8B BF16 在 H100 SXM 上单用户 decode 上限约 222 tok/s。
+- 说出 kernel 融合和 CUDA graph 各自减少的是哪一类开销（搬运字节 vs 启动次数）。
 
 ## 延伸阅读
 

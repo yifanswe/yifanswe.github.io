@@ -1,4 +1,4 @@
-"""11_kv_compression.py — GQA、最小 MLA（含权重吸收，数值验证与非吸收版本相等）、KV 大小计算器。
+"""11_kv_compression.py — GQA、最小 MLA（含权重吸收与 MQA 模式，数值验证与非吸收版本相等）、最小 DSA（索引器 + top-k）、KV 大小计算器。
 
 运行：python 11_kv_compression.py   （Apple Silicon 上几秒；优先 mps，回退 cpu）
 """
@@ -110,6 +110,55 @@ def mla_demo():
     print(f"[MLA] 每 token 每层缓存 dc+dr = {64+16} 个数；同尺寸 MHA 需 2*H*hd = {2*4*32}")
 
 
+def mqa_mode_demo():
+    """MLA 的 MQA 模式：吸收后，缓存就是 1 个 KV 头、维度 dc+dr 的 MQA。K = [c_KV; k_R]，V = 同一缓存的前 dc 维。"""
+    m = TinyMLA()
+    h = torch.randn(32, 256, dtype=torch.float64)
+    S = h.shape[0]
+    c, kr = m.cache(h)                                                  # [S, dc], [S, dr]
+    qn, qr = m.queries(h)
+    W_UK = m.W_UK.view(-1, m.H, m.dn).permute(1, 0, 2)                  # [H, dc, dn]
+    q = torch.cat([qn @ W_UK.transpose(-1, -2), qr], -1)[None]          # [B=1, H, S, dc+dr]  每个 query 头 dc+dr 维
+    kv = torch.cat([c, kr], -1)[None, None]                              # [B=1, H_kv=1, S, dc+dr]  ← 唯一的缓存张量
+    k, v = kv, kv[..., :c.shape[1]]                                      # K 用全部 dc+dr 维；V 只用前 dc 维（同一块显存）
+    mask = torch.full((S, S), float("-inf"), dtype=h.dtype).triu(1)
+    p = torch.softmax(q @ k.transpose(-1, -2) / math.sqrt(m.dn + m.dr) + mask, -1)   # [1, H, S, S]（K 在头维广播）
+    o_lat = (p @ v)[0]                                                  # [H, S, dc]
+    W_UV = m.W_UV.view(-1, m.H, m.dv).permute(1, 0, 2)                  # [H, dc, dv]
+    out = (o_lat @ W_UV).transpose(0, 1).reshape(S, -1) @ m.W_O         # [S, D]
+    print(f"[MQA 模式] q {tuple(q.shape)}，KV 缓存 {tuple(kv.shape)}，与非吸收版 max|diff| = {(out - m.naive(h)).abs().max():.2e}")
+
+
+# ---------------- 4. DSA 最小实现：闪电索引器打分 + top-k + 只对选中条目做 MQA ----------------
+def dsa_demo(T=2048, H=8, d=64, H_I=4, d_I=16, topk=128):
+    """DeepSeek-V3.2 报告式 (1)(2)：I[t,s] = sum_j w[t,j] * ReLU(q_I[t,j]·k_I[s])；每个 query 取 top-k 个 s 做注意力。"""
+    g = torch.Generator().manual_seed(0)
+    q = torch.randn(H, T, d, generator=g, dtype=torch.float64)          # 主注意力 query [H, T, d]
+    kv = torch.randn(T, d, generator=g, dtype=torch.float64)            # MQA：所有头共享的 KV 条目 [T, d]
+    q_I = torch.randn(T, H_I, d_I, generator=g, dtype=torch.float64)    # 索引器 query [T, H_I, d_I]
+    w_I = torch.randn(T, H_I, generator=g, dtype=torch.float64)         # 每个索引器头的权重 [T, H_I]
+    k_I = torch.randn(T, d_I, generator=g, dtype=torch.float64)         # 索引器 key（所有索引器头共享）[T, d_I]
+    I = torch.einsum("tjd,sd->tjs", q_I, k_I).relu()                     # [T, H_I, T]
+    I = (w_I[:, :, None] * I).sum(1)                                     # [T, T]  索引分数
+    causal = torch.ones(T, T, dtype=torch.bool).tril()
+    I = I.masked_fill(~causal, float("-inf"))
+    idx = I.topk(topk, dim=-1).indices                                   # [T, topk]  每个 query 选中的位置
+    # (a) 稀疏写法：gather 选中的条目，只算 topk 个分数
+    kv_sel = kv[idx]                                                     # [T, topk, d]
+    valid = torch.gather(causal, 1, idx)                                 # 前 topk 个 query 可选位置不足 topk，屏蔽无效项
+    sc = torch.einsum("htd,tkd->htk", q, kv_sel) / math.sqrt(d)
+    sc = sc.masked_fill(~valid, float("-inf"))
+    o_sparse = torch.einsum("htk,tkd->htd", sc.softmax(-1), kv_sel)      # [H, T, d]
+    # (b) 稠密参考：完整 T×T 分数 + 只放行 top-k 位置的掩码
+    allow = torch.zeros(T, T, dtype=torch.bool).scatter(1, idx, True) & causal
+    full = (q @ kv.T / math.sqrt(d)).masked_fill(~allow, float("-inf"))
+    o_dense = full.softmax(-1) @ kv
+    print(f"[DSA] T={T}, top-k={topk}: idx {tuple(idx.shape)}，kv_sel {tuple(kv_sel.shape)}，"
+          f"稀疏 vs 掩码稠密 max|diff| = {(o_sparse - o_dense).abs().max():.2e}")
+    print(f"[DSA] 核心注意力每 query 读 {topk} 条 KV（稠密为最多 {T} 条）；索引器每 query 仍要对全部 {T} 个 key 打分，"
+          f"但每个 key 只有 d_I={d_I} 维、H_I={H_I} 个头")
+
+
 # ---------------- 3. KV 大小计算器 ----------------
 def kv_bytes_per_token(kind, layers, n_kv=None, hd=None, dc=None, dr=None, bytes_per=2.0):
     if kind in ("MHA", "GQA", "MQA"):
@@ -164,4 +213,6 @@ if __name__ == "__main__":
     print("device:", DEV)
     gqa_demo()
     mla_demo()
+    mqa_mode_demo()
+    dsa_demo()
     calculator()

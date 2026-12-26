@@ -1,6 +1,6 @@
 """02_gpt.py — 单文件最小 GPT（现代写法：pre-norm + RMSNorm + SwiGLU + 手写因果注意力）
 
-用法（Apple Silicon 上约 2–4 分钟）：
+用法（Apple Silicon 上默认约 5 分钟；--steps 300 约 1 分钟）：
     python 02_gpt.py                    # 默认配置训练并采样
     python 02_gpt.py --heads 1          # 练习：改头数
     python 02_gpt.py --no-residual      # 练习：去掉残差
@@ -28,6 +28,7 @@ p.add_argument("--steps", type=int, default=2000)
 p.add_argument("--lr", type=float, default=1e-3)
 p.add_argument("--no-residual", action="store_true")
 p.add_argument("--no-scale", action="store_true")
+p.add_argument("--mlp", choices=["swiglu", "gelu"], default="swiglu")   # 练习 4
 p.add_argument("--seed", type=int, default=0)
 args = p.parse_args()
 
@@ -114,7 +115,11 @@ class Block(nn.Module):
     def __init__(self, d, H, hidden):
         super().__init__()
         self.norm1, self.attn = RMSNorm(d), CausalSelfAttention(d, H)
-        self.norm2, self.mlp = RMSNorm(d), SwiGLU(d, hidden)
+        if args.mlp == "gelu":                       # 练习 4：GPT-2 式 MLP，d -> 4d -> d，参数 8d^2
+            self.norm2, self.mlp = RMSNorm(d), nn.Sequential(
+                nn.Linear(d, 4 * d, bias=False), nn.GELU(), nn.Linear(4 * d, d, bias=False))
+        else:
+            self.norm2, self.mlp = RMSNorm(d), SwiGLU(d, hidden)
 
     def forward(self, x):                            # pre-norm：先归一化再进子层
         if args.no_residual:
@@ -172,7 +177,8 @@ print(f"手写注意力 vs F.scaled_dot_product_attention: max|diff| = {diff:.2e
 d, H, L, T = args.d_model, args.heads, args.layers, args.seq
 model = GPT(V, d, H, L, T).to(device)
 h = model.hidden
-formula = V * d + T * d + L * (4 * d * d + 3 * d * h + 2 * d) + d + d * V
+mlp_params = 8 * d * d if args.mlp == "gelu" else 3 * d * h
+formula = V * d + T * d + L * (4 * d * d + mlp_params + 2 * d) + d + d * V
 actual = sum(p.numel() for p in model.parameters())
 print(f"d={d} heads={H} layers={L} hidden={h}  参数量 公式={formula:,}  代码={actual:,}")
 
@@ -195,7 +201,7 @@ for step in range(args.steps + 1):
     lr = args.lr * min(1.0, (step + 1) / 100) * 0.5 * (1 + math.cos(math.pi * step / args.steps))
     for g in opt.param_groups:
         g["lr"] = lr
-    if step % 200 == 0:
+    if step % 200 == 0 or step == args.steps:
         e = estimate()
         print(f"step {step:5d}  train {e['train']:.3f}  val {e['val']:.3f}  "
               f"lr {lr:.1e}  {time.time() - t0:6.1f}s")

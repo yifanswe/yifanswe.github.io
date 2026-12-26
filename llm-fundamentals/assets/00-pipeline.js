@@ -2,29 +2,31 @@
 var root=document.getElementById('viz-00-pipeline'); if(!root) return;
 var S=[
  {n:'文本',s:'字符串',d:'"The capital of France is"',a:'07-serving-systems.md',t:'推理服务（vLLM/SGLang）从 HTTP 请求拿到字符串。'},
- {n:'分词器',s:'str → [T] int',d:'BPE 子词切分；Qwen4 词表 248,320',a:'02-gpt-from-scratch.md',t:'CPU 上完成，通常不是瓶颈。'},
- {n:'词嵌入',s:'[B,T] → [B,T,2048]',d:'查表：[248320,2048]；Qwen4 另有 1000 万条 n-gram 嵌入表（第 2 层加入，可放主机内存）',a:'02-gpt-from-scratch.md',t:'按索引取行，没有乘法。'},
- {n:'注意力 ×40',s:'[B,T,2048] → [B,T,2048]',d:'30 层 Gated DeltaNet：每序列固定 60 MiB 状态（fp32）\n10 层稀疏注意力 QSA：16 个 Q 头、2 个 KV 头、head_dim 256，bf16 每 token 每层 2 KiB KV',a:'13-linear-attention-hybrid.md',t:'长上下文的显存和带宽主要花在这里。'},
- {n:'MoE ×40',s:'[B,T,2048] → 选 8+1 个专家 → [B,T,2048]',d:'256 个路由专家 + 1 个共享专家，每个专家中间维度 512',a:'09-mixture-of-experts.md',t:'参数的大头，但每 token 只用约 3B 激活参数。'},
- {n:'输出头',s:'[B,2048] → [B,248320]',d:'最后一个位置乘 [2048,248320] 得到 logits',a:'04-inference-kv-cache.md',t:'每个词一个分数。'},
- {n:'采样',s:'[B,248320] → [B] int',d:'softmax(logits/温度) 后按概率抽一个 token；MTP 头还可一次草拟多个 token',a:'04-inference-kv-cache.md',t:'抽出的 token 追加到输入，回到“词嵌入”做下一步 decode。'}];
-var box=document.createElement('div');box.className='viz-title';box.textContent='点击任一阶段：Qwen4-35B-A3B 的张量形状（B=批大小，T=本步 token 数）';root.appendChild(box);
+ {n:'分词器',s:'str → [B,T] int',d:'BPE 子词切分；Qwen3-8B 词表（vocab_size）151,936',a:'02-gpt-from-scratch.md',t:'CPU 上完成，通常不是瓶颈。'},
+ {n:'词嵌入',s:'[B,T] → [B,T,4096]',d:'查表：W_emb [151936,4096]，约 6.2 亿参数',a:'02-gpt-from-scratch.md',t:'按索引取行，没有乘法。'},
+ {n:'注意力 ×36',s:'[B,T,4096] → [B,T,4096]',d:'Q：32 个头 × head_dim 128 → [B,32,T,128]\nK、V：8 个 KV 头（GQA）→ [B,8,T,128]，写入 KV 缓存\nbf16 每 token 每层 KV = 2×8×128×2 = 4 KiB，36 层共 144 KiB',a:'04-inference-kv-cache.md',t:'长上下文的显存和带宽主要花在 KV 上。'},
+ {n:'MLP ×36',s:'[B,T,4096] → [B,T,12288] → [B,T,4096]',d:'SwiGLU：gate/up [4096,12288]，down [12288,4096]；每层约 1.5 亿参数',a:'02-gpt-from-scratch.md',t:'参数的大头（约 2/3）。'},
+ {n:'输出头',s:'[B,4096] → [B,151936]',d:'最后一个位置乘 W_lm [4096,151936] 得到 logits（8B 不与嵌入共享权重）',a:'04-inference-kv-cache.md',t:'每个词一个分数。'},
+ {n:'采样',s:'[B,151936] → [B] int',d:'softmax(logits/τ) 后按概率抽一个 token',a:'04-inference-kv-cache.md',t:'抽出的 token 追加到输入，回到“词嵌入”做下一步 decode。'}];
+var box=document.createElement('div');box.className='viz-title';box.textContent='默认选中“注意力 ×36”，切换 prefill/decode 看形状变化；点击任一阶段：Qwen3-8B 的张量形状（B=批大小，T=本步 token 数）';root.appendChild(box);
 var ctl=document.createElement('div');ctl.className='viz-controls';
 ctl.innerHTML='<label><input type="radio" name="v00m" value="p" checked> prefill（T=提示长度）</label><label><input type="radio" name="v00m" value="d"> decode（T=1）</label>';root.appendChild(ctl);
-var NS='http://www.w3.org/2000/svg',svg=document.createElementNS(NS,'svg');svg.setAttribute('viewBox','0 0 700 150');svg.style.width='100%';root.appendChild(svg);
+var NS='http://www.w3.org/2000/svg',svg=document.createElementNS(NS,'svg');svg.setAttribute('viewBox','0 0 410 195');svg.style.width='100%';svg.style.maxWidth='560px';root.appendChild(svg);
 var out=document.createElement('div');out.className='viz-readout';root.appendChild(out);
-var cur=0,mode='p',rects=[];
-S.forEach(function(st,i){var x=6+i*99,g=document.createElementNS(NS,'g');g.style.cursor='pointer';
- var r=document.createElementNS(NS,'rect');r.setAttribute('x',x);r.setAttribute('y',40);r.setAttribute('width',88);r.setAttribute('height',50);r.setAttribute('rx',6);r.setAttribute('stroke','#4a7bd0');
- var t=document.createElementNS(NS,'text');t.setAttribute('x',x+44);t.setAttribute('y',70);t.setAttribute('text-anchor','middle');t.setAttribute('font-size','13');t.textContent=st.n;
+var cur=3,mode='p',rects=[];
+function mk(tag,at){var e=document.createElementNS(NS,tag);for(var k in at)e.setAttribute(k,at[k]);return e;}
+S.forEach(function(st,i){var row=i<4?0:1,col=i<4?i:i-4,x=6+col*99,y=row?110:30,g=document.createElementNS(NS,'g');g.style.cursor='pointer';
+ var r=mk('rect',{x:x,y:y,width:88,height:50,rx:6,stroke:'#4a7bd0'});
+ var t=mk('text',{x:x+44,y:y+30,'text-anchor':'middle','font-size':'13'});t.textContent=st.n;
  g.appendChild(r);g.appendChild(t);g.onclick=function(){cur=i;draw();};svg.appendChild(g);rects.push(r);
- if(i<S.length-1){var l=document.createElementNS(NS,'line');l.setAttribute('x1',x+88);l.setAttribute('x2',x+99);l.setAttribute('y1',65);l.setAttribute('y2',65);l.setAttribute('stroke','#555');svg.appendChild(l);}});
-var back=document.createElementNS(NS,'path');back.setAttribute('d','M650 92 L650 125 L250 125 L250 92');back.setAttribute('fill','none');back.setAttribute('stroke','#c8811a');back.setAttribute('stroke-dasharray','4 3');svg.appendChild(back);
-var bt=document.createElementNS(NS,'text');bt.setAttribute('x',450);bt.setAttribute('y',142);bt.setAttribute('text-anchor','middle');bt.setAttribute('font-size','12');bt.setAttribute('fill','#c8811a');bt.textContent='decode 循环：新 token 回到嵌入层';svg.appendChild(bt);
+ if(i<S.length-1&&i!==3)svg.appendChild(mk('line',{x1:x+88,x2:x+99,y1:y+25,y2:y+25,stroke:'#555'}));});
+svg.appendChild(mk('path',{d:'M347 80 L347 97 L50 97 L50 110',fill:'none',stroke:'#555'}));
+svg.appendChild(mk('path',{d:'M292 135 L400 135 L400 88 L248 88 L248 80',fill:'none',stroke:'#c8811a','stroke-dasharray':'4 3'}));
+var bt=mk('text',{x:205,y:185,'text-anchor':'middle','font-size':'12',fill:'#c8811a'});bt.textContent='虚线：decode 循环，新 token 回到词嵌入';svg.appendChild(bt);
 ctl.addEventListener('change',function(e){mode=e.target.value;draw();});
 function draw(){rects.forEach(function(r,i){r.setAttribute('fill',i==cur?'#cfe0fb':'#fff');});
- var st=S[cur],sh=st.s;if(mode==='d')sh=sh.replace(/,T,/g,',1,').replace(/\[B,T\]/g,'[B,1]');
- var extra=(cur==3)?(mode==='p'?'\nprefill：T 个 token 两两计算分数，QSA 每个 query 只算索引器选出的约 2048 个 token，算力受限。':'\ndecode：1 个 query 读取全部历史 KV，QSA 只读选中的 KV 块，GDN 只读固定状态，带宽受限。'):'';
- out.innerHTML='';out.appendChild(document.createTextNode(st.n+'  '+sh+'\n'+st.d+'\n'+st.t+extra+'\n'));
+ var st=S[cur],sh=st.s,dd=st.d;if(mode==='d'){sh=sh.replace(/,T,/g,',1,').replace(/\[B,T\]/g,'[B,1]');dd=dd.replace(/,T,/g,',1,');}
+ var extra=(cur==3)?(mode==='p'?'\nprefill：分数矩阵 [B,32,T,T]，T 个 token 两两计算，算力受限。':'\ndecode：q 只有 1 行，分数 [B,32,1,T_past+1]，要读全部历史 KV，带宽受限。'):'';
+ out.innerHTML='';out.appendChild(document.createTextNode(st.n+'  '+sh+'\n'+dd+'\n'+st.t+extra+'\n'));
  var a=document.createElement('a');var slug=st.a.replace('.md','');a.href=(location.pathname.indexOf('/zh/')===0?'/zh':'')+'/llm-fundamentals/'+slug.replace(/^[0-9]+a?-/,'')+'/';a.textContent='→ 详见 '+slug;out.appendChild(a);}
 draw();})();
